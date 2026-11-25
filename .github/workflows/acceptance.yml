@@ -1,0 +1,62 @@
+name: MySQL acceptance
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  acceptance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: local-ci-root-only
+        ports:
+          - 3306/tcp
+        options: >-
+          --health-cmd="mysqladmin --protocol=tcp ping --silent"
+          --health-interval=5s
+          --health-timeout=4s
+          --health-retries=24
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Format, vet and check workbench scripts
+        run: |
+          test -z "$(gofmt -l cmd internal)"
+          go vet ./...
+          node --check internal/gateway/workbench/workbench.js
+      - name: Create isolated test and upgrade schemas
+        env:
+          MYSQL_CONTAINER: ${{ job.services.mysql.id }}
+        run: |
+          docker exec -i -e MYSQL_PWD=local-ci-root-only "$MYSQL_CONTAINER" mysql --user=root <<'SQL'
+          CREATE DATABASE object_storage_test_ci CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin;
+          CREATE DATABASE object_storage_test_upgrade CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin;
+          CREATE USER 'storage_test'@'%' IDENTIFIED BY 'local-ci-app-only';
+          GRANT ALL PRIVILEGES ON object_storage_test_ci.* TO 'storage_test'@'%';
+          GRANT ALL PRIVILEGES ON object_storage_test_upgrade.* TO 'storage_test'@'%';
+          SQL
+      - name: Run MySQL, replica and upgrade tests
+        env:
+          MYSQL_TEST_PORT: ${{ job.services.mysql.ports[3306] }}
+        run: |
+          export OBJECT_STORAGE_TEST_MYSQL_DSN="storage_test:local-ci-app-only@tcp(127.0.0.1:$MYSQL_TEST_PORT)/object_storage_test_ci"
+          export OBJECT_STORAGE_TEST_UPGRADE_DSN="storage_test:local-ci-app-only@tcp(127.0.0.1:$MYSQL_TEST_PORT)/object_storage_test_upgrade"
+          go test -race -count=1 -timeout 10m -v ./...
+      - name: Build standalone binaries
+        run: |
+          go build -trimpath -o "$RUNNER_TEMP/object-storage" ./cmd/object-storage
+          go build -trimpath -o "$RUNNER_TEMP/storage-load" ./cmd/storage-load

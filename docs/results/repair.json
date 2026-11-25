@@ -1,0 +1,18 @@
+{
+  "input_bytes": 134217728,
+  "maintenance": {
+    "expired_uploads": 0,
+    "pruned_versions": 0,
+    "checked_blocks": 4,
+    "data_at_risk": 0,
+    "collection_attempts": 0,
+    "drain_steps": 0
+  },
+  "milliseconds": 4082,
+  "original_verified_copies": 2,
+  "replacement_node": "storage-b",
+  "sha256": "2ba775be30dff184503702b2b6f7d4ce7c516323ce37cfd6ae09e691c12a37d6",
+  "final_verified_live_copies": 2,
+  "unavailable_node": "storage-a",
+  "version": 2
+}

@@ -1,0 +1,21 @@
+name: 问题报告
+description: 提交可复现的对象存储问题
+body:
+  - type: input
+    id: version
+    attributes:
+      label: 版本与系统
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤与合成样本
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: 预期结果与实际结果
+    validations:
+      required: true
