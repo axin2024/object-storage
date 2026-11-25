@@ -1,0 +1,8 @@
+/.local/
+/dist/
+/bin/
+/.env.*
+!/.env.example
+/.env
+*.exe
+*.test
