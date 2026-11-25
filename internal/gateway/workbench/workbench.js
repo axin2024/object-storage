@@ -1,0 +1,524 @@
+'use strict';
+
+const byID = (id) => document.getElementById(id);
+const query = (values) => new URLSearchParams(Object.entries(values).filter(([, value]) => value !== undefined)).toString();
+const stamp = (value) => value ? new Date(value).toLocaleString('zh-CN', {hour12: false}) : '—';
+const MiB = 1024 * 1024;
+const labels = {
+  objects: '对象与版本', uploads: '上传会话', usage: '容量与审计',
+  open: '可续传', expired: '已过期', aborted: '已中止', published: '已发布',
+  healthy: '通过', degraded: '副本不足', unrecoverable: '无可用副本',
+  object_published: '发布对象', object_deleted: '添加删除标记', version_pruned: '清理历史版本',
+  block_collected: '回收数据块', upload_opened: '开始上传', upload_aborted: '中止上传',
+  upload_expired: '会话到期', bucket_created: '创建存储桶', credential_issued: '签发凭据',
+  credential_revoked: '撤销凭据', quota_updated: '更新租户容量',
+};
+const problems = {
+  UNAUTHORIZED: '访问令牌无效或已过期', FORBIDDEN: '当前令牌没有此操作的权限', NOT_FOUND: '资源不存在或不在授权范围内',
+  REPLICA_QUORUM_UNAVAILABLE: '验证通过的副本数量未达到写入门槛', MISSING_PARTS: '有分片尚未确认',
+  MANIFEST_CONFLICT: '提交清单与已确认分片不一致', VERSION_CONDITION_FAILED: '对象版本已经变化，请刷新后重试',
+  PART_CONFLICT: '相同片号已有不同内容', UPLOAD_EXPIRED: '上传会话已过期', QUOTA_EXCEEDED: '可预留容量不足',
+  OBJECT_VERSION_PRUNED: '版本已超过保留期限', OBJECT_DATA_UNAVAILABLE: '当前没有可校验的副本',
+};
+const state = {
+  token: '', bucket: '', buckets: new Map(), view: 'objects', revision: 0,
+  objectCursor: '', uploadBefore: 0, auditBefore: 0, selected: new Map(),
+  upload: null, transfer: null, detail: null,
+  bulkBusy: false,
+};
+
+function element(name, content, className) {
+  const item = document.createElement(name);
+  if (content !== undefined) item.textContent = content;
+  if (className) item.className = className;
+  return item;
+}
+
+function message(id, text = '', isError = false) {
+  const target = byID(id);
+  target.textContent = text;
+  target.dataset.level = isError ? 'error' : 'normal';
+  target.hidden = !text;
+}
+
+function listen(id, event, handler, notice = 'message') {
+  byID(id).addEventListener(event, async (input) => {
+    try {
+      await handler(input);
+    } catch (error) {
+      message(notice, error.message, true);
+    }
+  });
+}
+
+async function request(path, {method = 'GET', json, body, headers = {}, signal} = {}) {
+  const response = await fetch(path, {
+    method, headers: {...headers, ...(json === undefined ? {} : {'Content-Type': 'application/json'}), Authorization: 'Bearer ' + state.token},
+    body: json === undefined ? body : JSON.stringify(json), signal, cache: 'no-store', redirect: 'error',
+  });
+  if (!response.ok) {
+    const failure = await response.json().catch(() => ({}));
+    const detail = failure.missing_parts ? '（' + failure.missing_parts.join('、') + '）' : '';
+    throw new Error((problems[failure.code] || failure.code || 'HTTP ' + response.status) + detail);
+  }
+  return response;
+}
+
+async function data(path, options) {
+  return (await request(path, options)).json();
+}
+
+function bucketAPI(resource, params) {
+  if (!state.bucket) throw new Error('请先选择一个存储桶');
+  return '/v1/buckets/' + encodeURIComponent(state.bucket) + '/' + resource + (params ? '?' + query(params) : '');
+}
+
+function size(value) {
+  if (value < 1024) return value.toLocaleString('zh-CN') + ' B';
+  const place = Math.min(4, Math.floor(Math.log(value) / Math.log(1024)));
+  return (value / 1024 ** place).toLocaleString('zh-CN', {maximumFractionDigits: 2}) + ' ' + ['B', 'KiB', 'MiB', 'GiB', 'TiB'][place];
+}
+
+function row(target, fields) {
+  const tr = element('tr');
+  for (const value of fields) {
+    const cell = element('td');
+    if (value instanceof Node) cell.append(value);
+    else cell.textContent = value;
+    tr.append(cell);
+  }
+  target.append(tr);
+}
+
+function empty(target, columns, text) {
+  const tr = element('tr');
+  const td = element('td', text, 'empty');
+  td.colSpan = columns;
+  tr.append(td);
+  target.append(tr);
+}
+
+function description(target, fields) {
+  target.replaceChildren();
+  for (const [label, content] of fields) target.append(element('dt', label), element('dd', content));
+}
+
+function action(text, handler, className = 'object-key', notice = 'message') {
+  const control = element('button', text, className);
+  control.type = 'button';
+  control.addEventListener('click', async () => {
+    try { await handler(); } catch (error) { message(notice, error.message, true); }
+  });
+  return control;
+}
+
+async function chooseView(name) {
+  state.view = name;
+  for (const button of document.querySelectorAll('[data-view]')) {
+    if (button.dataset.view === name) button.setAttribute('aria-current', 'page');
+    else button.removeAttribute('aria-current');
+  }
+  for (const panel of document.querySelectorAll('.view')) panel.hidden = panel.id !== name;
+  byID('heading').textContent = labels[name];
+  byID('parent-label').textContent = name === 'usage' ? '当前租户' : state.bucket || '暂无授权的存储桶';
+  message('message');
+  const revision = ++state.revision;
+  await loadPage(name, revision, false);
+}
+
+async function loadPage(name, revision, append) {
+  if (name === 'usage') return loadUsage(revision, append);
+  if (name === 'uploads') return loadUploads(revision, append);
+  return loadObjects(revision, append);
+}
+
+async function loadObjects(revision, append) {
+  const table = byID('object-rows');
+  const history = byID('history').checked;
+  if (!append) {
+    table.replaceChildren();
+    byID('more-objects').hidden = true;
+    state.objectCursor = '';
+  }
+  if (!state.bucket) {
+    empty(table, 5, '使用有权访问存储桶的令牌连接');
+    return;
+  }
+  const page = await data(bucketAPI('objects', {prefix: byID('prefix').value, versions: history, cursor: state.objectCursor, limit: 40}));
+  if (revision !== state.revision) return;
+  for (const item of page.items) {
+    const box = element('input');
+    box.type = 'checkbox';
+    box.hidden = history;
+    box.checked = state.selected.has(item.object_key);
+    box.setAttribute('aria-label', '选择 ' + item.object_key);
+    box.addEventListener('change', () => {
+      if (box.checked) state.selected.set(item.object_key, item.version_id);
+      else state.selected.delete(item.object_key);
+      selection();
+    });
+    const key = action(item.object_key, () => openDetails(item));
+    const version = item.kind === 'delete_marker' ? item.revision + ' · 删除标记' : item.pruned_at ? item.revision + ' · 已清理' : item.revision;
+    row(table, [box, key, version, size(item.bytes), stamp(item.created_at)]);
+  }
+  if (!table.childElementCount) empty(table, 5, '当前筛选条件下没有对象');
+  state.objectCursor = page.next_cursor || '';
+  byID('more-objects').hidden = !state.objectCursor;
+  selection();
+}
+
+function selection() {
+  byID('selection').hidden = !state.selected.size;
+  byID('selected-count').textContent = '已选 ' + state.selected.size + ' 个对象';
+}
+
+async function openDetails(item) {
+  const detail = {item, version: item.version_id, path: bucketAPI('object', {key: item.object_key, version_id: item.version_id})};
+  state.detail = detail;
+  const active = item.kind === 'object' && !item.pruned_at;
+  byID('detail-heading').textContent = item.object_key;
+  description(byID('object-detail'), [
+    ['版本 ID', item.version_id], ['版本序号', item.revision], ['大小', size(item.bytes)],
+    ['创建时间', stamp(item.created_at)], ['SHA-256', item.sha256 || '—'],
+  ]);
+  byID('download-row').hidden = !active;
+  byID('integrity-heading').hidden = !active;
+  byID('integrity-table').hidden = !active;
+  byID('integrity-rows').replaceChildren();
+  message('detail-note');
+  byID('details').showModal();
+  if (active) {
+    try {
+      const result = await data(bucketAPI('integrity', {key: item.object_key, version_id: item.version_id}));
+      if (state.detail !== detail) return;
+      for (const part of result.parts) {
+        const last = labels[part.check_state] || '待巡检';
+        row(byID('integrity-rows'), [part.part_number, part.healthy_copies + ' / ' + part.target_copies, last + ' · ' + stamp(part.checked_at)]);
+      }
+    } catch (error) {
+      if (state.detail === detail) message('detail-note', error.message, true);
+    }
+  }
+}
+
+async function download() {
+  const detail = state.detail;
+  if (!detail) return;
+  const filename = detail.item.object_key.split('/').filter(Boolean).at(-1) || 'object.bin';
+  if (detail.item.bytes > 64 * MiB) {
+    if (!window.showSaveFilePicker) throw new Error('当前浏览器可下载至 64 MiB。更大的文件请用 API 客户端下载。');
+    const destination = await window.showSaveFilePicker({suggestedName: filename});
+    const response = await request(detail.path);
+    await response.body.pipeTo(await destination.createWritable());
+  } else {
+    const response = await request(detail.path);
+    const local = URL.createObjectURL(await response.blob());
+    const link = element('a');
+    link.href = local;
+    link.download = filename;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(local), 30000);
+  }
+  message('detail-note', '已校验并传输所选版本');
+}
+
+async function loadUploads(revision, append) {
+  const table = byID('upload-rows');
+  if (!append) {
+    table.replaceChildren();
+    byID('more-uploads').hidden = true;
+    state.uploadBefore = 0;
+  }
+  if (!state.bucket) {
+    empty(table, 5, '请选择一个存储桶');
+    return;
+  }
+  const path = bucketAPI('uploads', {limit: 30, before: state.uploadBefore || undefined});
+  const page = await data(path);
+  if (revision !== state.revision) return;
+  for (const upload of page.items) {
+    const controls = element('div', undefined, 'buttons');
+    controls.append(action('查看', () => showUpload(upload)));
+    if (upload.state === 'open' && !upload.expired) {
+      controls.append(action('中止', async () => {
+        if (!confirm('中止此会话并释放其预留容量？')) return;
+        await data('/v1/uploads/' + upload.upload_id, {method: 'DELETE'});
+        if (state.upload?.upload_id === upload.upload_id) resetUpload();
+        await chooseView('uploads');
+      }));
+    }
+    const status = upload.expired ? '已过期' : labels[upload.state];
+    row(table, [upload.object_key, status, size(upload.uploaded_bytes), stamp(upload.expires_at), controls]);
+  }
+  if (!table.childElementCount) empty(table, 5, '暂无上传会话');
+  state.uploadBefore = page.next_before || 0;
+  byID('more-uploads').hidden = !state.uploadBefore;
+}
+
+function showUpload(upload) {
+  if (state.transfer) throw new Error('请先暂停当前传输');
+  if (upload.bucket_id !== state.buckets.get(state.bucket)?.id) throw new Error('请在该会话所属的存储桶中打开');
+  byID('upload-id').value = upload.upload_id;
+  byID('upload-info').hidden = false;
+  description(byID('upload-info'), [
+    ['对象键', upload.object_key], ['状态', upload.expired ? '已过期' : labels[upload.state]],
+    ['确认字节', size(upload.uploaded_bytes)], ['会话 ID', upload.upload_id],
+    ['到期时间', stamp(upload.expires_at)], ['发布版本', upload.completed_version_id || '—'],
+  ]);
+  if (upload.state === 'open' && !upload.expired) {
+    state.upload = upload;
+    byID('object-key').value = upload.object_key;
+    byID('object-key').readOnly = true;
+    byID('upload-heading').textContent = '继续上传';
+    byID('clear-upload').hidden = false;
+  } else {
+    resetUpload(false);
+  }
+}
+
+function resetUpload(clearInfo = true) {
+  state.upload = null;
+  byID('object-key').readOnly = false;
+  byID('object-key').value = '';
+  byID('upload-file').value = '';
+  byID('upload-heading').textContent = '开始上传';
+  byID('clear-upload').hidden = true;
+  if (clearInfo) {
+    byID('upload-info').hidden = true;
+    byID('upload-id').value = '';
+  }
+}
+
+async function transfer(file, key) {
+  const chunk = Math.max(4 * MiB, Math.ceil(file.size / 10000));
+  if (chunk > 128 * MiB) throw new Error('文件超出分片容量上限');
+  const control = new AbortController();
+  const signal = control.signal;
+  state.transfer = control;
+  byID('send-upload').disabled = true;
+  byID('bucket').disabled = true;
+  byID('cancel-transfer').hidden = false;
+  byID('progress').hidden = false;
+  byID('progress').value = 0;
+  try {
+    const upload = state.upload || await data(bucketAPI('uploads'), {method: 'POST', json: {object_key: key, planned_bytes: file.size}, signal});
+    if (upload.planned_bytes !== undefined && upload.planned_bytes !== file.size) throw new Error('所选文件大小与会话规划不一致');
+    state.transfer = null;
+    showUpload(upload);
+    state.transfer = control;
+    const path = '/v1/uploads/' + upload.upload_id;
+    const known = new Map();
+    for (let after = 0;;) {
+      const page = await data(path + '/parts?' + query({after, limit: 1000}), {signal});
+      for (const part of page) known.set(part.part_number, part);
+      if (page.length < 1000) break;
+      after = page.at(-1).part_number;
+    }
+    const parts = [];
+    const count = Math.max(1, Math.ceil(file.size / chunk));
+    for (let index = 0; index < count; index++) {
+      signal.throwIfAborted();
+      const part = file.slice(index * chunk, (index + 1) * chunk);
+      const hash = await crypto.subtle.digest('SHA-256', await part.arrayBuffer());
+      const sha256 = [...new Uint8Array(hash)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+      const partNumber = index + 1;
+      const prior = known.get(partNumber);
+      if (prior && prior.sha256 !== sha256) {
+        throw new Error('第 ' + partNumber + ' 片与会话记录不一致，请选择原文件或新开会话');
+      }
+      if (!prior) await data(path + '/parts/' + partNumber, {method: 'PUT', body: part, headers: {'X-Checksum-SHA256': sha256}, signal});
+      parts.push({part_number: partNumber, sha256});
+      byID('progress').value = 100 * partNumber / count;
+      message('upload-status', '已确认 ' + partNumber + ' / ' + count + ' 片');
+    }
+    message('upload-status', '正在核对副本并发布版本');
+    const version = await data(path + '/complete', {method: 'POST', json: {parts}, signal});
+    message('upload-status', '已发布版本 ' + version.version_id + ' · ' + version.sha256);
+    resetUpload();
+    if (state.view === 'uploads') await chooseView('uploads');
+  } catch (error) {
+    if (!signal.aborted) throw error;
+    message('upload-status', '传输已暂停。刷新会话后可以继续上传。');
+  } finally {
+    state.transfer = null;
+    byID('send-upload').disabled = false;
+    byID('bucket').disabled = false;
+    byID('cancel-transfer').hidden = true;
+  }
+}
+
+async function loadUsage(revision, append) {
+  const table = byID('audit-rows');
+  if (!append) {
+    table.replaceChildren();
+    byID('usage-metrics').replaceChildren();
+    byID('more-audit').hidden = true;
+    byID('quota-form').hidden = true;
+    state.auditBefore = 0;
+    const usage = await data('/v1/usage');
+    if (revision !== state.revision) return;
+    byID('quota-form').hidden = false;
+    byID('quota-bytes').value = usage.quota_bytes;
+    const counters = [
+      ['租户容量', usage.quota_bytes], ['当前对象', usage.live_bytes], ['保留历史', usage.retained_history_bytes],
+      ['上传预留', usage.reserved_bytes], ['已确认临时数据', usage.confirmed_temporary_bytes], ['暂存片大小', usage.staging_temporary_bytes],
+      ['去重后的当前数据', usage.distinct_live_block_bytes], ['已校验副本', usage.physical_healthy_bytes], ['待确认副本', usage.physical_unverified_bytes],
+    ];
+    for (const [name, bytes] of counters) {
+      const item = element('div', undefined, 'metric');
+      item.append(element('span', name), element('strong', size(bytes)));
+      byID('usage-metrics').append(item);
+    }
+  }
+  const events = await data('/v1/audit?' + query({limit: 25, before: state.auditBefore || undefined}));
+  if (revision !== state.revision) return;
+  for (const event of events) {
+    const target = event.details?.object_key || event.details?.upload_id || '#' + event.target_id;
+    row(table, [stamp(event.occurred_at), labels[event.type] || event.type, target, event.credential_id ? '#' + event.credential_id : '服务']);
+  }
+  if (!table.childElementCount) empty(table, 4, '暂无审计记录');
+  state.auditBefore = events.at(-1)?.id || 0;
+  byID('more-audit').hidden = events.length < 25;
+}
+
+listen('login', 'submit', async (event) => {
+  event.preventDefault();
+  const button = event.submitter;
+  button.disabled = true;
+  message('connect-message');
+  state.token = byID('token').value.trim();
+  state.buckets.clear();
+  try {
+    for (let after = '';;) {
+      const page = await data('/v1/buckets?' + query({after, limit: 1000}));
+      for (const bucket of page) state.buckets.set(bucket.name, bucket);
+      if (page.length < 1000) break;
+      after = page.at(-1).name;
+    }
+  } catch (error) {
+    state.token = '';
+    throw error;
+  } finally {
+    button.disabled = false;
+  }
+  byID('token').value = '';
+  const select = byID('bucket');
+  select.replaceChildren();
+  for (const name of state.buckets.keys()) select.append(new Option(name, name));
+  state.bucket = select.value;
+  byID('connect').hidden = true;
+  byID('logout').hidden = false;
+  byID('app').hidden = false;
+  await chooseView('objects');
+}, 'connect-message');
+
+listen('logout', 'click', () => {
+  state.transfer?.abort();
+  location.reload();
+});
+listen('bucket', 'change', () => {
+  state.bucket = byID('bucket').value;
+  state.selected.clear();
+  byID('bulk-results').hidden = true;
+  resetUpload();
+  return chooseView(state.view);
+});
+for (const button of document.querySelectorAll('[data-view]')) {
+  button.addEventListener('click', () => chooseView(button.dataset.view).catch((error) => message('message', error.message, true)));
+}
+listen('refresh', 'click', () => chooseView(state.view));
+listen('bucket-form', 'submit', async (event) => {
+  event.preventDefault();
+  if (state.transfer || state.bulkBusy) throw new Error('请等当前操作结束');
+  const button = event.submitter;
+  const name = byID('bucket-name').value;
+  const replica_count = byID('copies').valueAsNumber;
+  const write_quorum = byID('quorum').valueAsNumber;
+  if (write_quorum > replica_count) throw new Error('写入门槛不能高于副本数');
+  button.disabled = true;
+  try {
+    const bucket = await data('/v1/buckets', {method: 'POST', json: {name, policy: {replica_count, write_quorum, upload_ttl_seconds: 86400}}});
+    state.buckets.set(bucket.name, bucket);
+    byID('bucket').append(new Option(bucket.name, bucket.name));
+    if (!state.transfer && !state.bulkBusy) {
+      byID('bucket').value = bucket.name;
+      state.bucket = bucket.name;
+      state.selected.clear();
+      resetUpload();
+      await chooseView('objects');
+    }
+    byID('bucket-name').value = '';
+  } finally {
+    button.disabled = false;
+  }
+});
+listen('quota-form', 'submit', async (event) => {
+  event.preventDefault();
+  const quota_bytes = byID('quota-bytes').valueAsNumber;
+  if (!Number.isSafeInteger(quota_bytes) || quota_bytes < 1) throw new Error('请填写有效的整数字节数');
+  event.submitter.disabled = true;
+  try {
+    await data('/v1/usage/quota', {method: 'PUT', json: {quota_bytes}});
+    if (state.view === 'usage') await chooseView('usage');
+  } finally {
+    event.submitter.disabled = false;
+  }
+});
+listen('object-filter', 'submit', (event) => {
+  event.preventDefault();
+  return chooseView('objects');
+});
+for (const [id, view] of [['more-objects', 'objects'], ['more-uploads', 'uploads'], ['more-audit', 'usage']]) {
+  listen(id, 'click', async () => {
+    byID(id).disabled = true;
+    try { await loadPage(view, state.revision, true); } finally { byID(id).disabled = false; }
+  });
+}
+listen('remove-selected', 'click', async () => {
+  const selected = [...state.selected];
+  if (!selected.length || !confirm('为选中的 ' + selected.length + ' 个对象添加删除标记？')) return;
+  const list = byID('bulk-results');
+  const button = byID('remove-selected');
+  list.replaceChildren();
+  list.hidden = false;
+  button.disabled = true;
+  state.bulkBusy = true;
+  byID('bucket').disabled = true;
+  try {
+    for (const [key, expected] of selected) {
+      const result = element('li');
+      try {
+        if (!Number.isSafeInteger(expected)) throw new Error('请通过 API 指定版本条件');
+        await data(bucketAPI('object', {key, expected_version: expected}), {method: 'DELETE'});
+        state.selected.delete(key);
+        result.textContent = key + ' · 已添加删除标记';
+      } catch (error) {
+        result.textContent = key + ' · ' + error.message;
+        result.dataset.level = 'error';
+      }
+      list.append(result);
+    }
+    if (state.view === 'objects') await chooseView('objects');
+  } finally {
+    button.disabled = false;
+    state.bulkBusy = false;
+    byID('bucket').disabled = false;
+  }
+});
+listen('download', 'click', download, 'detail-note');
+listen('upload-form', 'submit', (event) => {
+  event.preventDefault();
+  if (state.bulkBusy) throw new Error('请等批量操作结束');
+  const file = byID('upload-file').files[0];
+  return transfer(file, byID('object-key').value || file.name);
+}, 'upload-status');
+listen('resume-form', 'submit', async (event) => {
+  event.preventDefault();
+  showUpload(await data('/v1/uploads/' + encodeURIComponent(byID('upload-id').value)));
+}, 'upload-status');
+listen('cancel-transfer', 'click', () => state.transfer?.abort());
+listen('clear-upload', 'click', () => {
+  if (!state.transfer) resetUpload();
+});

@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Object Storage · 对象存储工作台</title>
+  <link rel="stylesheet" href="/workbench.css">
+  <script src="/workbench.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="mark" aria-hidden="true"></span><span>Object Storage</span></div>
+    <button id="logout" class="quiet" type="button" hidden>断开连接</button>
+  </header>
+  <main>
+    <section id="connect" class="connect">
+      <p class="overline">自托管对象存储</p>
+      <h1>对象存储工作台</h1>
+      <form id="login" class="connect-form">
+        <label for="token">访问令牌</label>
+        <input id="token" type="password" required autocomplete="off" spellcheck="false">
+        <button type="submit">连接工作台</button>
+      </form>
+    </section>
+
+    <div id="app" class="workspace" hidden>
+      <aside>
+        <label for="bucket">当前存储桶</label>
+        <select id="bucket"></select>
+        <details class="create-bucket">
+          <summary>创建存储桶</summary>
+          <form id="bucket-form">
+            <label for="bucket-name">桶名称</label>
+            <input id="bucket-name" pattern="[a-z0-9][a-z0-9\-]{1,61}[a-z0-9]" required>
+            <label for="copies">副本数</label>
+            <input id="copies" type="number" min="1" max="9" value="2" required>
+            <label for="quorum">写入门槛</label>
+            <input id="quorum" type="number" min="1" max="9" value="2" required>
+            <button type="submit" class="secondary">创建</button>
+          </form>
+        </details>
+        <nav aria-label="工作台页面">
+          <button type="button" data-view="objects" aria-current="page">对象与版本</button>
+          <button type="button" data-view="uploads">上传会话</button>
+          <button type="button" data-view="usage">容量与审计</button>
+        </nav>
+      </aside>
+      <section class="content">
+        <header class="page-header">
+          <div><p id="parent-label" class="overline"></p><h1 id="heading"></h1></div>
+          <button id="refresh" class="secondary" type="button">刷新</button>
+        </header>
+
+        <section id="objects" class="view">
+          <form id="object-filter" class="toolbar">
+            <label>键前缀 <input id="prefix" placeholder="例如 images/" maxlength="1024"></label>
+            <label class="check"><input id="history" type="checkbox">包含历史版本</label>
+            <button type="submit" class="secondary">筛选</button>
+          </form>
+          <div id="selection" class="selection" hidden>
+            <span id="selected-count"></span>
+            <button id="remove-selected" class="danger" type="button">添加删除标记</button>
+          </div>
+          <ul id="bulk-results" class="results" hidden></ul>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th scope="col">选择</th><th scope="col">对象键</th><th scope="col">版本</th><th scope="col">大小</th><th scope="col">创建时间</th></tr></thead>
+              <tbody id="object-rows"></tbody>
+            </table>
+          </div>
+          <button id="more-objects" class="secondary more" type="button" hidden>下一页</button>
+        </section>
+
+        <section id="uploads" class="view" hidden>
+          <div class="upload-grid">
+            <form id="upload-form" class="panel">
+              <h2 id="upload-heading">开始上传</h2>
+              <label for="object-key">对象键</label>
+              <input id="object-key" placeholder="保留原文件名或输入完整对象键">
+              <label for="upload-file">本地文件</label>
+              <input id="upload-file" type="file" required>
+              <div class="buttons">
+                <button id="send-upload" type="submit">上传并发布</button>
+                <button id="cancel-transfer" class="secondary" type="button" hidden>暂停传输</button>
+                <button id="clear-upload" class="quiet" type="button" hidden>退出续传</button>
+              </div>
+              <progress id="progress" value="0" max="100" hidden></progress>
+              <p id="upload-status" role="status"></p>
+            </form>
+            <form id="resume-form" class="panel">
+              <h2>查找会话</h2>
+              <label for="upload-id">会话 ID</label>
+              <input id="upload-id" pattern="[0-9a-fA-F]{32}" placeholder="32 位十六进制" required spellcheck="false">
+              <button type="submit" class="secondary">打开会话</button>
+              <dl id="upload-info" hidden></dl>
+            </form>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th scope="col">对象键</th><th scope="col">状态</th><th scope="col">已确认</th><th scope="col">到期时间</th><th scope="col">操作</th></tr></thead>
+              <tbody id="upload-rows"></tbody>
+            </table>
+          </div>
+          <button id="more-uploads" class="secondary more" type="button" hidden>下一页</button>
+        </section>
+
+        <section id="usage" class="view" hidden>
+          <div id="usage-metrics" class="metrics"></div>
+          <form id="quota-form" class="toolbar" hidden>
+            <label>租户容量（字节） <input id="quota-bytes" type="number" min="1" required></label>
+            <button type="submit" class="secondary">更新容量</button>
+          </form>
+          <h2>租户审计</h2>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th scope="col">时间</th><th scope="col">事件</th><th scope="col">记录</th><th scope="col">操作者</th></tr></thead>
+              <tbody id="audit-rows"></tbody>
+            </table>
+          </div>
+          <button id="more-audit" class="secondary more" type="button" hidden>更早的记录</button>
+        </section>
+        <p id="message" class="notice" role="status" hidden></p>
+      </section>
+    </div>
+    <p id="connect-message" class="notice" role="status" hidden></p>
+  </main>
+
+  <dialog id="details">
+    <div class="dialog-header">
+      <h2 id="detail-heading">对象详情</h2>
+      <form method="dialog"><button class="quiet" type="submit">关闭</button></form>
+    </div>
+    <dl id="object-detail"></dl>
+    <div id="download-row" class="buttons" hidden>
+      <button id="download" type="button">下载此版本</button>
+    </div>
+    <h3 id="integrity-heading" hidden>副本校验</h3>
+    <div id="integrity-table" class="table-wrap" hidden>
+      <table>
+        <thead><tr><th scope="col">分片</th><th scope="col">活跃副本</th><th scope="col">最近巡检</th></tr></thead>
+        <tbody id="integrity-rows"></tbody>
+      </table>
+    </div>
+    <p id="detail-note" class="notice" role="status" hidden></p>
+  </dialog>
+</body>
+</html>
