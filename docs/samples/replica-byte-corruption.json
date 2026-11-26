@@ -1,0 +1,8 @@
+{
+  "bytes": 23,
+  "changed_byte_offset": 15,
+  "original_base64": "b2JqZWN0LXN0b3JhZ2UtZnJhZ21lbnQ=",
+  "original_sha256": "5d29b3c5398b1c9f7f9f03df2a47ee8762258b1ac6be7f4de8c5c037a2e69e45",
+  "corrupt_base64": "b2JqZWN0LXN0b3JhZ2UtRnJhZ21lbnQ=",
+  "corrupt_sha256": "3ce35aad2e87dbe7fa7f33366b9bb3c9058ff00d9573aaa05d907e469d71d2be"
+}

@@ -38,8 +38,7 @@ func (s *Store) Object(ctx context.Context, principal Principal, bucket, key str
 	if err != nil {
 		return Object{}, err
 	}
-	version, err := scanVersion(tx.QueryRowContext(ctx, versionSelect+` WHERE h.tenant_id = ? AND h.bucket_id = ?
-		AND h.object_key = ? AND v.id = IF(? = 0, h.current_version_id, ?)`, principal.tenant, bucketID, key, versionID, versionID))
+	version, err := loadObjectVersion(ctx, tx, principal.tenant, bucketID, key, versionID)
 	if err != nil {
 		return Object{}, err
 	}
@@ -57,6 +56,11 @@ func (s *Store) Object(ctx context.Context, principal Principal, bucket, key str
 		}
 	}
 	return object, tx.Commit()
+}
+
+func loadObjectVersion(ctx context.Context, tx *sql.Tx, tenant, bucket uint64, key string, versionID uint64) (Version, error) {
+	return scanVersion(tx.QueryRowContext(ctx, versionSelect+` WHERE h.tenant_id = ? AND h.bucket_id = ?
+		AND h.object_key = ? AND v.id = IF(? = 0, h.current_version_id, ?)`, tenant, bucket, key, versionID, versionID))
 }
 
 func loadObjectBlocks(ctx context.Context, tx *sql.Tx, tenant uint64, version Version) ([]ManifestBlock, error) {
@@ -116,6 +120,14 @@ func (s *Store) DeleteObject(ctx context.Context, principal Principal, bucket, k
 	if err := checkCondition(head, expected); err != nil {
 		return Version{}, err
 	}
+	version, err := deleteObjectVersion(ctx, tx, principal, head)
+	if err != nil {
+		return Version{}, err
+	}
+	return version, tx.Commit()
+}
+
+func deleteObjectVersion(ctx context.Context, tx *sql.Tx, principal Principal, head objectHead) (Version, error) {
 	if head.current == nil {
 		return Version{}, ErrNotFound
 	}
@@ -129,7 +141,7 @@ func (s *Store) DeleteObject(ctx context.Context, principal Principal, bucket, k
 	if err := writeAudit(ctx, tx, principal.tenant, &principal.credential, "object_deleted", version.ID, version); err != nil {
 		return Version{}, err
 	}
-	return version, tx.Commit()
+	return version, nil
 }
 
 type ObjectPage struct {

@@ -252,13 +252,17 @@ func findOrCreateHead(ctx context.Context, tx *sql.Tx, tenant, bucket uint64, ke
 		ON DUPLICATE KEY UPDATE id = id`, tenant, bucket, key); err != nil {
 		return objectHead{}, fmt.Errorf("lock object address: %w", err)
 	}
+	return loadObjectHead(ctx, tx, tenant, bucket, key)
+}
+
+func loadObjectHead(ctx context.Context, tx *sql.Tx, tenant, bucket uint64, key string) (objectHead, error) {
 	head := objectHead{tenant: tenant, bucket: bucket, key: key}
 	err := tx.QueryRowContext(ctx, `SELECT h.id, h.revision, h.current_version_id, COALESCE(v.kind = 'object', FALSE)
 		FROM object_heads h LEFT JOIN object_versions v ON v.id = h.current_version_id
 		WHERE h.tenant_id = ? AND h.bucket_id = ? AND h.object_key = ?`, tenant, bucket, key).
 		Scan(&head.id, &head.revision, &head.current, &head.live)
 	if err != nil {
-		return objectHead{}, fmt.Errorf("read object address: %w", err)
+		return objectHead{}, lookupError("read object address", err)
 	}
 	return head, nil
 }

@@ -92,6 +92,22 @@ func (g native) integrity(response http.ResponseWriter, request *http.Request, p
 	writeJSON(response, http.StatusOK, result)
 }
 
+func (g native) objectReport(response http.ResponseWriter, request *http.Request, principal metadata.Principal) {
+	query := request.URL.Query()
+	version, err := parsePositive(query.Get("version_id"))
+	if err != nil {
+		g.failure(response, err)
+		return
+	}
+	report, err := g.store.ExportObject(request.Context(), principal, request.PathValue("bucket"), query.Get("key"), version)
+	if err != nil {
+		g.failure(response, err)
+		return
+	}
+	response.Header().Set("Content-Disposition", `attachment; filename="object-report.json"`)
+	writeJSON(response, http.StatusOK, report)
+}
+
 func parsePositive(raw string) (uint64, error) {
 	if raw == "" {
 		return 0, nil

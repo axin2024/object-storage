@@ -4,6 +4,8 @@ param(
     [Parameter(Mandatory)][int]$Port,
     [Parameter(Mandatory)][string]$Database,
     [Parameter(Mandatory)][string]$RestoreDatabase,
+    [Parameter(Mandatory)][string]$RootPassword,
+    [string]$PreviousCLI,
     [ValidateSet('Demo', 'Load', 'Serve')][string]$Scenario = 'Demo'
 )
 
@@ -19,6 +21,7 @@ if ($Scenario -eq 'Load') {
     go build -trimpath -o $loadBinary ./cmd/storage-load
     if ($LASTEXITCODE -ne 0) { throw 'Building storage-load failed' }
 }
+$currentCLI = $binary
 
 $clusterKey = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).ToLowerInvariant()
 $liveDsn = $env:OBJECT_STORAGE_MYSQL_DSN
@@ -103,8 +106,63 @@ function Save-Evidence([string]$Name, $Record) {
     $Record | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $Fixture "$Name.json") -Encoding utf8
 }
 
+function Test-DrainPermissions([string]$NodeName) {
+    $secret = [guid]::NewGuid().ToString('N')
+    $roles = 'drain_proposer', 'drain_approver', 'drain_reader'
+    $readTables = 'object_storage_schema_migrations', 'node_drain_requests', 'nodes', 'replicas'
+    $sql = foreach ($role in $roles) {
+        "CREATE USER '$role'@'127.0.0.1' IDENTIFIED BY '$secret';"
+        foreach ($table in $readTables) { "GRANT SELECT ON $RestoreDatabase.$table TO '$role'@'127.0.0.1';" }
+    }
+    $sql += @(
+        "GRANT INSERT ON $RestoreDatabase.node_drain_requests TO 'drain_proposer'@'127.0.0.1';",
+        "GRANT UPDATE (approved_by, approved_at) ON $RestoreDatabase.node_drain_requests TO 'drain_approver'@'127.0.0.1';",
+        "GRANT UPDATE (state, drain_started_at, next_drain_at) ON $RestoreDatabase.nodes TO 'drain_approver'@'127.0.0.1';"
+    )
+    $savedPassword = $env:MYSQL_PWD
+    try {
+        $env:MYSQL_PWD = $RootPassword
+        $sql -join "`n" | & (Join-Path $MySQLBin 'mysql.exe') --no-defaults --protocol=TCP --host=127.0.0.1 "--port=$Port" --user=root
+        if ($LASTEXITCODE -ne 0) { throw 'Unable to provision isolated node drain roles' }
+    } finally {
+        $env:MYSQL_PWD = $savedPassword
+    }
+
+    $savedDsn = $env:OBJECT_STORAGE_MYSQL_DSN
+    $suffix = ":${secret}@tcp(127.0.0.1:$Port)/$RestoreDatabase"
+    try {
+        $env:OBJECT_STORAGE_MYSQL_DSN = 'drain_reader' + $suffix
+        $null = & $binary node-drain-request $NodeName 'cannot propose' 2>$null
+        if ($LASTEXITCODE -eq 0) { throw 'A reader was allowed to request node retirement' }
+        $env:OBJECT_STORAGE_MYSQL_DSN = 'drain_proposer' + $suffix
+        $pending = Invoke-Storage node-drain-request $NodeName 'Replace the isolated sample node' | ConvertFrom-Json
+        if ($pending.state -ne 'pending_approval' -or $pending.requested_by -ne 'drain_proposer@127.0.0.1' -or $pending.approved_by) {
+            throw 'The request did not retain the authenticated proposer and pending state'
+        }
+        $null = & $binary node-drain-approve $NodeName 2>$null
+        if ($LASTEXITCODE -eq 0) { throw 'The requester could approve via a request-only account' }
+        $env:OBJECT_STORAGE_MYSQL_DSN = 'drain_approver' + $suffix
+        $approved = Invoke-Storage node-drain-approve $NodeName | ConvertFrom-Json
+        if ($approved.state -ne 'draining' -or $approved.requested_by -ne $pending.requested_by -or $approved.approved_by -ne 'drain_approver@127.0.0.1') {
+            throw 'The approval lost its authenticated account or the original requester'
+        }
+        $env:OBJECT_STORAGE_MYSQL_DSN = 'drain_reader' + $suffix
+        $settled = Invoke-Storage node-drain-status $NodeName | ConvertFrom-Json
+        if ($settled.approved_at -ne $approved.approved_at) { throw 'A read-only account could not read the durable approval' }
+        Save-Evidence -Name 'drain-approval' -Record $settled
+        Write-Output 'Node retirement recorded separate MySQL requester and approver accounts, with a read-only status account.'
+    } finally {
+        $env:OBJECT_STORAGE_MYSQL_DSN = $savedDsn
+    }
+}
+
 try {
     $env:OBJECT_STORAGE_CLUSTER_KEY = $clusterKey
+    $previousVersion = $null
+    if ($PreviousCLI) {
+        $binary = $PreviousCLI
+        $previousVersion = Invoke-Storage version | ConvertFrom-Json
+    }
     $schema = Invoke-Storage migrate | ConvertFrom-Json
     $tenant = Invoke-Storage tenant-create sample-operator 4294967296 | ConvertFrom-Json
     $other = Invoke-Storage tenant-create sample-reader 67108864 | ConvertFrom-Json
@@ -151,10 +209,36 @@ try {
         $workbench.StatusCode -ne 200 -or $workbench.Content -notmatch '/workbench.js') {
         throw 'Range, tenant isolation, or embedded workbench probe failed'
     }
+    if ($previousVersion) {
+        Stop-StorageProcess $gateway
+        $binary = $currentCLI
+        $schema = Invoke-Storage migrate | ConvertFrom-Json
+        if ($schema.version -le $previousVersion.schema) { throw 'The release fixture did not upgrade the previous schema' }
+        $gateway = Start-StorageGateway -ListenerPort $gatewayPort -DSN $liveDsn -Label 'gateway-upgraded'
+        $upgradedFile = Join-Path $Fixture 'upgraded-12mib.bin'
+        $upgraded = Invoke-Storage get -version $version.version_id archive-files samples/three-parts.bin $upgradedFile | ConvertFrom-Json
+        $null = Invoke-Storage verify $upgradedFile $originalDigest
+        $upgradedHead = Invoke-WebRequest -Method Head -Uri ($env:OBJECT_STORAGE_GATEWAY_URL + $path) -Headers $headers -TimeoutSec 20
+        if ($upgradedHead.Headers['X-Object-Version'][0] -ne [string]$version.version_id -or $upgraded.sha256 -ne $originalDigest -or $upgraded.bytes -ne $version.bytes) {
+            throw 'The upgraded gateway changed the previous object version, length, or digest'
+        }
+        Write-Output "Upgraded $($previousVersion.version) schema $($previousVersion.schema) to $($schema.version), preserving version $($version.version_id) and original bytes."
+    }
+    $reportURL = "$env:OBJECT_STORAGE_GATEWAY_URL/v1/buckets/archive-files/object-report.json?key=samples%2Fthree-parts.bin&version_id=$($version.version_id)"
+    $reportResponse = Invoke-WebRequest -Uri $reportURL -Headers $headers -TimeoutSec 20
+    $objectReport = $reportResponse.Content | ConvertFrom-Json
+    $otherReport = Invoke-WebRequest -Uri $reportURL -Headers $otherHeaders -TimeoutSec 20 -SkipHttpErrorCheck
+    if ($reportResponse.Headers['Content-Disposition'] -notmatch 'object-report.json' -or $otherReport.StatusCode -ne 404 -or
+        $objectReport.version.sha256 -ne $originalDigest -or $objectReport.physical_healthy_bytes -ne 24MB -or
+        $objectReport.parts.Count -ne 3 -or @($objectReport.parts | Where-Object { $_.healthy_copies -ne 2 -or $_.replicas.Count -ne 2 }).Count -ne 0) {
+        throw 'The version report did not reflect the persisted replica accounting and tenant boundary'
+    }
+    Save-Evidence -Name 'object-report' -Record $objectReport
     Save-Evidence -Name 'demo' -Record @{
         schema = $schema.version; bytes = $version.bytes; version = $version.version_id; sha256 = $originalDigest
         physical_healthy_bytes = $usage.physical_healthy_bytes; range_status = $part.StatusCode; range_bytes = $part.RawContentStream.Length
         cross_tenant_read_status = $denied.StatusCode; workbench_status = $workbench.StatusCode
+        previous_release = $previousVersion
         go = (go version); platform = [Runtime.InteropServices.RuntimeInformation]::OSDescription
     }
     Write-Output "Verified sample version $($version.version_id) SHA-256 $originalDigest"
@@ -204,6 +288,19 @@ try {
         return
     }
 
+    $emptyFile = Join-Path $Fixture 'empty.bin'
+    [IO.File]::WriteAllBytes($emptyFile, [byte[]]::new(0))
+    $batchVersion = Invoke-Storage put -if-version 0 archive-files samples/empty.bin $emptyFile | ConvertFrom-Json
+    $batchURL = "$env:OBJECT_STORAGE_GATEWAY_URL/v1/buckets/archive-files/delete-batches/restore-demo"
+    $batchBody = @{items = @(
+        @{object_key = 'samples/empty.bin'; expected_version = $batchVersion.version_id},
+        @{object_key = 'samples/missing.bin'; expected_version = $batchVersion.version_id}
+    )} | ConvertTo-Json -Depth 4 -Compress
+    $prepared = Invoke-RestMethod -Method Put -Uri $batchURL -Headers $headers -ContentType 'application/json' -Body $batchBody -TimeoutSec 20
+    if ($prepared.state -ne 'prepared' -or $prepared.items[0].state -ne 'not_started') { throw 'The batch was executed before explicit confirmation' }
+    $otherBatch = Invoke-WebRequest -Uri $batchURL -Headers $otherHeaders -SkipHttpErrorCheck -TimeoutSec 20
+    if ($otherBatch.StatusCode -ne 404) { throw 'A different tenant could load the prepared batch' }
+
     Stop-StorageProcess $gateway
     foreach ($node in $nodes) { Stop-StorageProcess $node.Process }
     $clientArgs = @('--no-defaults', '--protocol=TCP', '--host=127.0.0.1', "--port=$Port", '--user=object_storage_test')
@@ -228,8 +325,20 @@ try {
     $restore = Invoke-Storage get -version $version.version_id archive-files samples/three-parts.bin $restoredFile | ConvertFrom-Json
     $null = Invoke-Storage verify $restoredFile $originalDigest
     if ($restore.sha256 -ne $originalDigest -or $restore.bytes -ne 12MB -or $restored.HasExited) { throw 'Restored replica bytes differ' }
-    Save-Evidence -Name 'restore' -Record @{schema = $schema.version; version = $version.version_id; bytes = $restore.bytes; sha256 = $restore.sha256; copied_nodes = 3}
+    $recovered = Invoke-RestMethod -Uri $batchURL -Headers $headers -TimeoutSec 20
+    $resumed = Invoke-RestMethod -Method Post -Uri "$batchURL/execute" -Headers $headers -TimeoutSec 20
+    $replayed = Invoke-RestMethod -Method Post -Uri "$batchURL/execute" -Headers $headers -TimeoutSec 20
+    if ($recovered.batch_id -ne $prepared.batch_id -or $recovered.state -ne 'prepared' -or $recovered.credential_id -ne $credential.id -or
+        $resumed.state -ne 'completed' -or !$resumed.items[0].delete_marker_id -or $resumed.items[1].reason -ne 'NOT_FOUND' -or
+        $resumed.items[0].delete_marker_id -ne $replayed.items[0].delete_marker_id) {
+        throw 'The restored batch did not preserve identity, selection, and idempotent execution'
+    }
+    Save-Evidence -Name 'restore' -Record @{
+        schema = $schema.version; version = $version.version_id; bytes = $restore.bytes; sha256 = $restore.sha256; copied_nodes = 3
+        batch_id = $recovered.batch_id; batch_marker = $resumed.items[0].delete_marker_id; rejected_reason = $resumed.items[1].reason
+    }
     Write-Output "Restored MySQL plus three node directories. Version $($version.version_id) matches its original digest."
+    Test-DrainPermissions $nodes[-1].Name
 } finally {
     for ($i = $allProcesses.Count - 1; $i -ge 0; $i--) { Stop-StorageProcess $allProcesses[$i] }
     [Environment]::SetEnvironmentVariable('OBJECT_STORAGE_MYSQL_DSN', $liveDsn, 'Process')

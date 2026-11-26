@@ -23,6 +23,8 @@ type Bucket struct {
 	ID        uint64       `json:"id"`
 	TenantID  uint64       `json:"tenant_id"`
 	Name      string       `json:"name"`
+	Writable  bool         `json:"can_write"`
+	Managed   bool         `json:"can_admin"`
 	CreatedAt time.Time    `json:"created_at"`
 	Policy    BucketPolicy `json:"policy"`
 }
@@ -48,7 +50,7 @@ func (s *Store) CreateBucket(ctx context.Context, principal Principal, name stri
 	if err != nil {
 		return Bucket{}, err
 	}
-	bucket := Bucket{ID: uint64(id), TenantID: principal.tenant, Name: name, Policy: policy}
+	bucket := Bucket{ID: uint64(id), TenantID: principal.tenant, Name: name, Policy: policy, Writable: true, Managed: true}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO bucket_timelines (bucket_id) VALUES (?)`, bucket.ID); err != nil {
 		return Bucket{}, fmt.Errorf("initialize bucket timeline: %w", err)
 	}
@@ -84,6 +86,8 @@ func (s *Store) ListBuckets(ctx context.Context, principal Principal, after stri
 			&b.Policy.UploadTTL, &b.Policy.VersionRetention); err != nil {
 			return nil, fmt.Errorf("decode bucket: %w", err)
 		}
+		b.Writable = principal.CanWrite(b.ID)
+		b.Managed = principal.CanAdmin(b.ID)
 		items = append(items, b)
 	}
 	return items, rows.Err()

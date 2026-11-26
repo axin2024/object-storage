@@ -1,11 +1,13 @@
 param(
     [Parameter(Mandatory)][string]$MySQLBin,
     [ValidateSet('Integration', 'Demo', 'Load', 'Serve')][string]$Scenario = 'Integration',
+    [string]$PreviousCLI,
     [switch]$KeepFixture
 )
 
 $ErrorActionPreference = 'Stop'
 $MySQLBin = (Resolve-Path -LiteralPath $MySQLBin).Path
+if ($PreviousCLI) { $PreviousCLI = (Resolve-Path -LiteralPath $PreviousCLI).Path }
 $project = Split-Path $PSScriptRoot -Parent
 $fixtureRoot = (New-Item -ItemType Directory -Path (Join-Path $project '.local') -Force).FullName
 $nonce = [guid]::NewGuid().ToString('N')
@@ -66,7 +68,7 @@ GRANT ALL PRIVILEGES ON $restoreDatabase.* TO 'object_storage_test'@'127.0.0.1';
     } else {
         $env:OBJECT_STORAGE_MYSQL_DSN = $env:OBJECT_STORAGE_TEST_MYSQL_DSN
         & (Join-Path $PSScriptRoot 'test-cluster.ps1') -Fixture $fixture -MySQLBin $MySQLBin -Port $port `
-            -Database $database -RestoreDatabase $restoreDatabase -Scenario $Scenario
+            -Database $database -RestoreDatabase $restoreDatabase -Scenario $Scenario -RootPassword $rootPassword -PreviousCLI $PreviousCLI
     }
 } finally {
     if ($locationPushed) { Pop-Location }

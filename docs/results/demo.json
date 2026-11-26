@@ -1,13 +1,19 @@
 {
+  "previous_release": {
+    "commit": "148df76fbc1a99fcf87e5d944ea646e489332fb3",
+    "go": "go1.26.0",
+    "schema": 4,
+    "version": "v1.0.0"
+  },
   "version": 1,
+  "bytes": 12582912,
+  "sha256": "755c07cadeb0f9a091b3a33ab777f0cc3211e114b4c2af15eeebf32df9055f33",
+  "cross_tenant_read_status": 404,
+  "go": "go version go1.26.0 windows/amd64",
+  "workbench_status": 200,
+  "range_bytes": 100,
+  "range_status": 206,
   "platform": "Microsoft Windows 10.0.26200",
   "physical_healthy_bytes": 25165824,
-  "schema": 4,
-  "go": "go version go1.26.0 windows/amd64",
-  "cross_tenant_read_status": 404,
-  "bytes": 12582912,
-  "workbench_status": 200,
-  "sha256": "755c07cadeb0f9a091b3a33ab777f0cc3211e114b4c2af15eeebf32df9055f33",
-  "range_status": 206,
-  "range_bytes": 100
+  "schema": 5
 }

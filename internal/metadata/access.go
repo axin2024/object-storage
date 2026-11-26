@@ -47,6 +47,8 @@ func (p Principal) CredentialID() uint64 { return p.credential }
 
 func (p Principal) CanWrite(bucket uint64) bool { return p.allows(bucket, Write) }
 
+func (p Principal) CanAdmin(bucket uint64) bool { return p.allows(bucket, Admin) }
+
 func (p Principal) allows(bucket uint64, required Permission) bool {
 	if p.tenant == 0 || p.credential == 0 || (p.bucket != 0 && p.bucket != bucket) {
 		return false

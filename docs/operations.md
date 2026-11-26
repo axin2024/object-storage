@@ -24,9 +24,14 @@
 
 ```sh
 ./bin/object-storage maintenance -once -batch 32 -spool ./spool/maintenance
-./bin/object-storage node-drain storage-a
+./bin/object-storage node-drain-request storage-a 'Replace the storage disk'
 ./bin/object-storage node-drain-status storage-a
+./bin/object-storage node-drain-approve storage-a
 ```
+
+提交申请后显示 `pending_approval`，节点继续服务。审批后进入 `draining`。回执记录提交理由、时间和 MySQL 认证账户。使用独立的具名账号分配申请、审批和只读查询三类权限。旧命令 `node-drain` 作为审批命令的别名，需先提交申请。
+
+三个角色需要读取迁移状态、节点、退役申请和副本目录。申请角色在 `node_drain_requests` 上额外拥有插入权限。审批角色可以更新 `node_drain_requests` 的 `approved_by`、`approved_at` 以及 `nodes` 的 `state`、`drain_started_at`、`next_drain_at`。服务维护角色继续使用后台迁移所需权限。
 
 退役期间保留节点在线，维护进程先验证或建立活跃替代副本，再移除源副本。当状态为 `retired` 且剩余副本数为零时停止对应进程。如目标副本数超过可用节点数，保持节点并补充容量或节点后重新检查。
 

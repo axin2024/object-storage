@@ -5,8 +5,12 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
+	"unicode/utf8"
 )
+
+var ErrDrainApprovalRequired = errors.New("record a node retirement request before approving it")
 
 type DrainStatus struct {
 	NodeID    uint64     `json:"node_id"`
@@ -15,6 +19,11 @@ type DrainStatus struct {
 	Remaining int64      `json:"remaining_replicas"`
 	StartedAt *time.Time `json:"started_at,omitempty"`
 	RetiredAt *time.Time `json:"retired_at,omitempty"`
+	Reason    *string    `json:"request_reason,omitempty"`
+	Requester *string    `json:"requested_by,omitempty"`
+	Requested *time.Time `json:"requested_at,omitempty"`
+	Approver  *string    `json:"approved_by,omitempty"`
+	Approved  *time.Time `json:"approved_at,omitempty"`
 }
 
 type DrainLease struct {
@@ -24,15 +33,86 @@ type DrainLease struct {
 	Target  int
 }
 
+func (s *Store) RequestDrain(ctx context.Context, name, reason string) (DrainStatus, error) {
+	reason = strings.TrimSpace(reason)
+	if reason == "" || !utf8.ValidString(reason) || utf8.RuneCountInString(reason) > 240 {
+		return DrainStatus{}, ErrInvalid
+	}
+	return s.changeDrain(ctx, name, false, func(tx *sql.Tx, status DrainStatus) error {
+		if status.Reason != nil {
+			if *status.Reason == reason {
+				return nil
+			}
+			return ErrConflict
+		}
+		if status.State != "active" {
+			return ErrConflict
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO node_drain_requests (node_id, reason, requested_by) VALUES (?, ?, CURRENT_USER())`, status.NodeID, reason)
+		if err == nil {
+			return nil
+		}
+		if err = insertError("record node drain request", err); !errors.Is(err, ErrConflict) {
+			return err
+		}
+		current, err := readDrainStatus(tx.QueryRowContext(ctx, drainStatusSelect+` WHERE n.id = ?`, status.NodeID))
+		if err != nil {
+			return err
+		}
+		if current.Reason == nil || *current.Reason != reason {
+			return ErrConflict
+		}
+		return nil
+	})
+}
+
 func (s *Store) StartDrain(ctx context.Context, name string) (DrainStatus, error) {
+	return s.changeDrain(ctx, name, true, func(tx *sql.Tx, status DrainStatus) error {
+		if status.State == "active" {
+			return ErrDrainApprovalRequired
+		}
+		if status.State != "pending_approval" {
+			return nil
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE node_drain_requests SET approved_by = CURRENT_USER(), approved_at = UTC_TIMESTAMP(6)
+			WHERE node_id = ?`, status.NodeID); err != nil {
+			return fmt.Errorf("record node drain approval: %w", err)
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE nodes SET state = 'draining', drain_started_at = UTC_TIMESTAMP(6),
+			next_drain_at = UTC_TIMESTAMP(6) WHERE id = ?`, status.NodeID)
+		return err
+	})
+}
+
+func (s *Store) changeDrain(ctx context.Context, name string, approval bool, change func(*sql.Tx, DrainStatus) error) (DrainStatus, error) {
 	if !slug.MatchString(name) {
 		return DrainStatus{}, ErrInvalid
 	}
-	if _, err := s.db.ExecContext(ctx, `UPDATE nodes SET state = 'draining', drain_started_at = UTC_TIMESTAMP(6),
-		next_drain_at = UTC_TIMESTAMP(6) WHERE name = ? AND state = 'active'`, name); err != nil {
-		return DrainStatus{}, fmt.Errorf("start node drain: %w", err)
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return DrainStatus{}, err
 	}
-	return s.DrainStatus(ctx, name)
+	defer tx.Rollback()
+	lockNode := `SELECT id FROM nodes WHERE name = ? FOR SHARE`
+	if approval {
+		lockNode = `SELECT id FROM nodes WHERE name = ? FOR UPDATE`
+	}
+	var id uint64
+	if err := tx.QueryRowContext(ctx, lockNode, name).Scan(&id); err != nil {
+		return DrainStatus{}, lookupError("lock node drain request", err)
+	}
+	status, err := readDrainStatus(tx.QueryRowContext(ctx, drainStatusSelect+` WHERE n.id = ?`, id))
+	if err != nil {
+		return DrainStatus{}, err
+	}
+	if err := change(tx, status); err != nil {
+		return DrainStatus{}, err
+	}
+	status, err = readDrainStatus(tx.QueryRowContext(ctx, drainStatusSelect+` WHERE n.id = ?`, id))
+	if err != nil {
+		return DrainStatus{}, err
+	}
+	return status, tx.Commit()
 }
 
 func (s *Store) DrainStatus(ctx context.Context, name string) (DrainStatus, error) {
@@ -43,12 +123,18 @@ func (s *Store) DrainStatus(ctx context.Context, name string) (DrainStatus, erro
 }
 
 const drainStatusSelect = `SELECT n.id, n.name, n.state, n.drain_started_at, n.retired_at,
-	(SELECT COUNT(*) FROM replicas r WHERE r.node_id = n.id AND r.state != 'deleted') FROM nodes n`
+	(SELECT COUNT(*) FROM replicas r WHERE r.node_id = n.id AND r.state != 'deleted'),
+	d.reason, d.requested_by, d.requested_at, d.approved_by, d.approved_at
+	FROM nodes n LEFT JOIN node_drain_requests d ON d.node_id = n.id`
 
 func readDrainStatus(row *sql.Row) (DrainStatus, error) {
 	var status DrainStatus
-	if err := row.Scan(&status.NodeID, &status.NodeName, &status.State, &status.StartedAt, &status.RetiredAt, &status.Remaining); err != nil {
+	if err := row.Scan(&status.NodeID, &status.NodeName, &status.State, &status.StartedAt, &status.RetiredAt, &status.Remaining,
+		&status.Reason, &status.Requester, &status.Requested, &status.Approver, &status.Approved); err != nil {
 		return DrainStatus{}, lookupError("read node drain", err)
+	}
+	if status.State == "active" && status.Requested != nil && status.Approved == nil {
+		status.State = "pending_approval"
 	}
 	return status, nil
 }

@@ -1,7 +1,10 @@
 {
-  "copied_nodes": 3,
   "sha256": "755c07cadeb0f9a091b3a33ab777f0cc3211e114b4c2af15eeebf32df9055f33",
-  "schema": 4,
+  "rejected_reason": "NOT_FOUND",
   "version": 1,
+  "batch_marker": 3,
+  "batch_id": 1,
+  "schema": 5,
+  "copied_nodes": 3,
   "bytes": 12582912
 }

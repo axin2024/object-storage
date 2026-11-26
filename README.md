@@ -2,7 +2,7 @@
 
 面向自托管环境的 Go 对象存储。MySQL 保存租户、上传会话、对象版本和副本索引，独立存储节点保存实际字节。网关提供 HTTP API、命令行和内嵌工作台，维护进程处理巡检、修复、保留期与节点退役。
 
-[快速开始](docs/quickstart.md) · [API](docs/api.md) · [备份与运维](docs/operations.md) · [验收记录](docs/validation.md) · [需求文档](docs/requirements/01-产品总览-prd.md)
+[快速开始](docs/quickstart.md) · [API](docs/api.md) · [备份与运维](docs/operations.md) · [验收记录](docs/validation.md) · [版本变更](CHANGELOG.md) · [需求文档](docs/requirements/01-产品总览-prd.md)
 
 | 场景 | 能力 |
 | --- | --- |
@@ -10,7 +10,7 @@
 | 对象读取 | 完整摘要验证、单范围下载、条件读取、历史版本和快照分页 |
 | 多节点存储 | 跨故障域放置、写入门槛、坏副本隔离、后台修复与退役迁移 |
 | 生命周期 | 删除标记、历史版本保留、按引用回收、代数隔离和迟到写入保护 |
-| 租户运营 | 桶级权限、短期凭据、逻辑及物理容量对账、审计和批量删除标记 |
+| 租户运营 | 桶级权限、短期凭据、版本副本与用量报告、可续办的批量删除回执 |
 
 ## 在 Windows 试用
 

@@ -3,8 +3,10 @@ package metadata
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -101,6 +103,7 @@ func TestMySQLUpgradePreservesBucketUploadAndVersion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	advance(1, 4)
 	for range 2 {
 		version, err := Migrate(dsn)
 		if err != nil || version != SchemaVersion {
@@ -120,5 +123,43 @@ func TestMySQLUpgradePreservesBucketUploadAndVersion(t *testing.T) {
 	if err != nil || !ok || claim.ID != stage.Block.ID || claim.Target != 1 {
 		t.Fatalf("upgraded maintenance claim = %+v, %t, %v", claim, ok, err)
 	}
-	t.Logf("schema 2 → 3 → %d retained an open upload, published version %d, completion receipt and block %d", SchemaVersion, published.ID, stage.Block.ID)
+	t.Logf("schema 2 → 3 → 4 → %d retained an open upload, published version %d, completion receipt and block %d", SchemaVersion, published.ID, stage.Block.ID)
+	const batchKey = "upgraded-object"
+	prepared, err := store.PrepareDeleteBatch(ctx, actor, "upgrade-files", batchKey, []DeleteBatchItem{
+		{Key: upload.ObjectKey, ExpectedVersion: published.ID}, {Key: "absent.txt", ExpectedVersion: published.ID},
+	})
+	if err != nil || prepared.State != "prepared" {
+		t.Fatalf("prepare batch on historical object: %+v, %v", prepared, err)
+	}
+	if complete, err := store.executeDeleteItem(ctx, actor, "upgrade-files", batchKey); complete || err != nil {
+		t.Fatalf("first durable item ended the batch: %t, %v", complete, err)
+	}
+	peer, err := Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	partial, err := peer.GetDeleteBatch(ctx, actor, "upgrade-files", batchKey)
+	if err != nil || partial.State != "in_progress" || partial.Items[0].VersionID == 0 || partial.Items[1].State != "not_started" {
+		t.Fatalf("receipt after interruption: %+v, %v", partial, err)
+	}
+	var workers sync.WaitGroup
+	for _, connection := range []*Store{store, peer} {
+		workers.Go(func() {
+			final, err := connection.ExecuteDeleteBatch(ctx, actor, "upgrade-files", batchKey)
+			if err != nil || final.State != "completed" || final.Items[0].VersionID != partial.Items[0].VersionID ||
+				final.Items[1].Reason != "NOT_FOUND" {
+				t.Errorf("concurrent resume: %+v, %v", final, err)
+			}
+		})
+	}
+	workers.Wait()
+	if _, err := peer.Object(ctx, actor, "upgrade-files", upload.ObjectKey, 0, false); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("deleted object is still live: %v", err)
+	}
+	history, err := peer.ListObjects(ctx, actor, "upgrade-files", "", "", true, 20)
+	if err != nil || len(history.Items) != 2 || history.Items[0].ID != partial.Items[0].VersionID || history.Items[1].ID != published.ID {
+		t.Fatalf("unexpected history after concurrent retry: %+v, %v", history, err)
+	}
+	t.Logf("reopened batch %d from a second connection and resumed concurrently without another marker", prepared.ID)
 }

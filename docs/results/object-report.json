@@ -1,0 +1,85 @@
+{
+  "format": "object-storage/object-report-v1",
+  "bucket": "archive-files",
+  "generated_at": "2026-11-26T04:14:55.333216Z",
+  "credential_id": 1,
+  "version": {
+    "version_id": 1,
+    "bucket_id": 2,
+    "object_key": "samples/three-parts.bin",
+    "revision": 1,
+    "kind": "object",
+    "bytes": 12582912,
+    "sha256": "755c07cadeb0f9a091b3a33ab777f0cc3211e114b4c2af15eeebf32df9055f33",
+    "created_at": "2026-11-26T04:14:53.405299Z"
+  },
+  "distinct_block_bytes": 12582912,
+  "physical_reserved_bytes": 25165824,
+  "physical_healthy_bytes": 25165824,
+  "physical_unverified_bytes": 0,
+  "parts": [
+    {
+      "part_number": 1,
+      "healthy_copies": 2,
+      "target_copies": 2,
+      "block_bytes": 4194304,
+      "check_attempt": 0,
+      "replicas": [
+        {
+          "node": "storage-a",
+          "node_state": "active",
+          "replica_state": "healthy",
+          "checked_at": "2026-11-26T04:14:53.270104Z"
+        },
+        {
+          "node": "storage-c",
+          "node_state": "active",
+          "replica_state": "healthy",
+          "checked_at": "2026-11-26T04:14:53.28049Z"
+        }
+      ]
+    },
+    {
+      "part_number": 2,
+      "healthy_copies": 2,
+      "target_copies": 2,
+      "block_bytes": 4194304,
+      "check_attempt": 0,
+      "replicas": [
+        {
+          "node": "storage-a",
+          "node_state": "active",
+          "replica_state": "healthy",
+          "checked_at": "2026-11-26T04:14:53.314378Z"
+        },
+        {
+          "node": "storage-b",
+          "node_state": "active",
+          "replica_state": "healthy",
+          "checked_at": "2026-11-26T04:14:53.323238Z"
+        }
+      ]
+    },
+    {
+      "part_number": 3,
+      "healthy_copies": 2,
+      "target_copies": 2,
+      "block_bytes": 4194304,
+      "check_attempt": 0,
+      "replicas": [
+        {
+          "node": "storage-a",
+          "node_state": "active",
+          "replica_state": "healthy",
+          "checked_at": "2026-11-26T04:14:53.356463Z"
+        },
+        {
+          "node": "storage-c",
+          "node_state": "active",
+          "replica_state": "healthy",
+          "checked_at": "2026-11-26T04:14:53.367105Z"
+        }
+      ]
+    }
+  ]
+}

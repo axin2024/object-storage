@@ -72,11 +72,16 @@ func runMetadata(ctx context.Context, command string, args []string) error {
 			return errors.New("usage: object-storage node-register -zone ZONE -capacity BYTES NAME ENDPOINT")
 		}
 		return metadataResult(store.RegisterNode(ctx, flags.Arg(0), *zone, flags.Arg(1), *capacity))
-	case "node-drain", "node-drain-status":
+	case "node-drain-request":
+		if len(args) != 2 {
+			return errors.New("usage: object-storage node-drain-request NODE_NAME REASON")
+		}
+		return metadataResult(store.RequestDrain(ctx, args[0], args[1]))
+	case "node-drain", "node-drain-approve", "node-drain-status":
 		if len(args) != 1 {
 			return fmt.Errorf("usage: object-storage %s NODE_NAME", command)
 		}
-		if command == "node-drain" {
+		if command != "node-drain-status" {
 			return metadataResult(store.StartDrain(ctx, args[0]))
 		}
 		return metadataResult(store.DrainStatus(ctx, args[0]))

@@ -102,14 +102,17 @@ func TestMySQLGatewayResumesPartsAndRequiresTwoNodes(t *testing.T) {
 	}
 	handler := Handler(store, controller, logger)
 	var loseReceipt atomic.Bool
+	var loseBatchReceipt atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
-		if request.Method == http.MethodPost && strings.HasSuffix(request.URL.Path, "/complete") && loseReceipt.Swap(false) {
+		lostUpload := strings.HasSuffix(request.URL.Path, "/complete") && loseReceipt.Swap(false)
+		lostBatch := strings.HasSuffix(request.URL.Path, "/execute") && loseBatchReceipt.Swap(false)
+		if request.Method == http.MethodPost && (lostUpload || lostBatch) {
 			recorded := httptest.NewRecorder()
 			handler.ServeHTTP(recorded, request)
 			if recorded.Code == http.StatusOK {
 				panic(http.ErrAbortHandler)
 			}
-			t.Errorf("lost-receipt fixture completion had status %d: %s", recorded.Code, recorded.Body)
+			t.Errorf("lost-receipt fixture had status %d: %s", recorded.Code, recorded.Body)
 			response.WriteHeader(recorded.Code)
 			response.Write(recorded.Body.Bytes())
 			return
@@ -118,12 +121,12 @@ func TestMySQLGatewayResumesPartsAndRequiresTwoNodes(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 	httpClient := &http.Client{Timeout: 20 * time.Second}
-	exchange := func(method, path string, content []byte, replace string, want int, output any) error {
+	exchangeAs := func(token string, method, path string, content []byte, replace string, want int, output any) error {
 		req, err := http.NewRequestWithContext(ctx, method, server.URL+path, bytes.NewReader(content))
 		if err != nil {
 			return err
 		}
-		req.Header.Set("Authorization", "Bearer "+credential.Token)
+		req.Header.Set("Authorization", "Bearer "+token)
 		if replace != "" {
 			req.Header.Set("X-Replace-Part-Revision", replace)
 		}
@@ -143,6 +146,9 @@ func TestMySQLGatewayResumesPartsAndRequiresTwoNodes(t *testing.T) {
 			return json.Unmarshal(body, output)
 		}
 		return nil
+	}
+	exchange := func(method, path string, content []byte, replace string, want int, output any) error {
+		return exchangeAs(credential.Token, method, path, content, replace, want, output)
 	}
 	request := func(method, path string, content []byte, replace string, want int, output any) {
 		t.Helper()
@@ -251,6 +257,26 @@ func TestMySQLGatewayResumesPartsAndRequiresTwoNodes(t *testing.T) {
 	request(http.MethodGet, "/v1/usage", nil, "", http.StatusOK, &usage)
 	if usage.Live != 12<<20 || usage.DistinctBlocks != 12<<20 || usage.PhysicalHealthy != 24<<20 || usage.RetainedHistory != 0 || usage.Reserved != 0 {
 		t.Fatalf("usage for one 12 MiB object = %+v", usage)
+	}
+	reportPath := "/v1/buckets/archive-files/object-report.json?key=" + url.QueryEscape(upload.ObjectKey) + fmt.Sprintf("&version_id=%d", receipts[0].ID)
+	var report metadata.ObjectReport
+	request(http.MethodGet, reportPath, nil, "", http.StatusOK, &report)
+	if report.Format != "object-storage/object-report-v1" || report.CredentialID != credential.ID || report.GeneratedAt.IsZero() ||
+		report.Version.ID != receipts[0].ID || report.DistinctBytes != 12<<20 || report.PhysicalReservedBytes != 24<<20 ||
+		report.PhysicalHealthyBytes != 24<<20 || report.PhysicalPendingBytes != 0 || len(report.Parts) != 3 {
+		t.Fatalf("incorrect version report: %+v", report)
+	}
+	for _, part := range report.Parts {
+		if len(part.Replicas) != 2 || part.Replicas[0].Node == part.Replicas[1].Node || part.Target != 2 || part.Healthy != 2 {
+			t.Fatalf("reported replicas differ from node verification: %+v", part)
+		}
+	}
+	reader, err := store.IssueCredential(ctx, tenant.Name, "archive-files", "sample-reader", metadata.Read, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := exchangeAs(reader.Token, http.MethodGet, reportPath, nil, "", http.StatusForbidden, nil); err != nil {
+		t.Fatal(err)
 	}
 	request(http.MethodPut, "/v1/usage/quota", []byte(`{"quota_bytes":1}`), "", http.StatusInsufficientStorage, nil)
 	request(http.MethodPut, "/v1/usage/quota", []byte(`{"quota_bytes":67108864}`), "", http.StatusOK, nil)
@@ -446,6 +472,10 @@ func TestMySQLGatewayResumesPartsAndRequiresTwoNodes(t *testing.T) {
 	if repaired.State != "healthy" || repaired.Healthy != 2 || len(copies(firstBlock.Blob)) != 2 {
 		t.Fatalf("damaged copy repair = %+v", repaired)
 	}
+	request(http.MethodGet, reportPath, nil, "", http.StatusOK, &report)
+	if part := report.Parts[0]; part.State == nil || *part.State != "healthy" || part.CheckedAt == nil || part.Attempt != repaired.Attempt || part.Healthy != 2 {
+		t.Fatalf("report did not retain measured repair: %+v", part)
+	}
 	t.Logf("block %d repaired from the second verified replica", firstBlock.ID)
 	fixtureSQL("UPDATE object_versions SET prune_after = UTC_TIMESTAMP(6) - INTERVAL 1 SECOND WHERE id = ?", receipts[0].ID)
 	if ok, err := store.PruneVersion(ctx); !ok || err != nil {
@@ -476,7 +506,21 @@ func TestMySQLGatewayResumesPartsAndRequiresTwoNodes(t *testing.T) {
 	if digest(body) != digest(samples[1]) {
 		t.Fatal("shared version changed after collection")
 	}
-	if drain, err := store.StartDrain(ctx, nodeNames[0]); err != nil || drain.State != "draining" {
+	if _, err := store.StartDrain(ctx, nodeNames[0]); !errors.Is(err, metadata.ErrDrainApprovalRequired) {
+		t.Fatalf("unrequested node drain was accepted: %v", err)
+	}
+	const drainReason = "replace the fixture node"
+	pending, err := store.RequestDrain(ctx, nodeNames[0], drainReason)
+	if err != nil || pending.State != "pending_approval" || pending.Requester == nil || pending.Reason == nil || *pending.Reason != drainReason || pending.Approver != nil {
+		t.Fatalf("node drain request = %+v, %v", pending, err)
+	}
+	if _, found, err := store.ClaimDrain(ctx); found || err != nil {
+		t.Fatalf("maintenance claimed an unapproved migration: %t, %v", found, err)
+	}
+	if _, err := store.RequestDrain(ctx, nodeNames[0], "different reason"); !errors.Is(err, metadata.ErrConflict) {
+		t.Fatalf("original retirement reason was not protected: %v", err)
+	}
+	if drain, err := store.StartDrain(ctx, nodeNames[0]); err != nil || drain.State != "draining" || drain.Approver == nil || drain.Approved == nil {
 		t.Fatalf("start node drain = %+v, %v", drain, err)
 	}
 	var drained metadata.DrainStatus
@@ -489,7 +533,7 @@ func TestMySQLGatewayResumesPartsAndRequiresTwoNodes(t *testing.T) {
 			break
 		}
 	}
-	if drained.State != "retired" || drained.Remaining != 0 || len(copies(object.Blocks[1].Blob)) != 2 {
+	if drained.State != "retired" || drained.Remaining != 0 || drained.Requester == nil || drained.Approver == nil || len(copies(object.Blocks[1].Blob)) != 2 {
 		t.Fatalf("drain lost a verified active replacement = %+v", drained)
 	}
 	for _, index := range copies(object.Blocks[1].Blob) {
@@ -514,5 +558,62 @@ func TestMySQLGatewayResumesPartsAndRequiresTwoNodes(t *testing.T) {
 	if !foundPrune {
 		t.Fatal("version pruning was not audited")
 	}
+	batchPath := "/v1/buckets/archive-files/delete-batches/receipt-check"
+	selection := map[string][]metadata.DeleteBatchItem{"items": {
+		{Key: interrupted.ObjectKey, ExpectedVersion: retried.ID},
+		{Key: "samples/zz.bin", ExpectedVersion: receipts[0].ID},
+		{Key: "missing.bin", ExpectedVersion: retried.ID},
+	}}
+	var batch metadata.DeleteBatch
+	request(http.MethodPut, batchPath, encode(selection), "", http.StatusOK, &batch)
+	if batch.State != "prepared" || len(batch.Items) != 3 || batch.Items[0].State != "not_started" || batch.CredentialID != credential.ID {
+		t.Fatalf("invalid prepared receipt: %+v", batch)
+	}
+	if err := exchangeAs(reader.Token, http.MethodGet, batchPath, nil, "", http.StatusForbidden, nil); err != nil {
+		t.Fatal(err)
+	}
+	writer, err := store.IssueCredential(ctx, tenant.Name, "archive-files", "sample-writer", metadata.Write, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := exchangeAs(writer.Token, http.MethodPost, batchPath+"/execute", nil, "", http.StatusNotFound, nil); err != nil {
+		t.Fatal(err)
+	}
+	loseBatchReceipt.Store(true)
+	if err := exchange(http.MethodPost, batchPath+"/execute", nil, "", http.StatusOK, nil); err == nil {
+		t.Fatal("batch fixture did not lose the response")
+	}
+	request(http.MethodGet, batchPath, nil, "", http.StatusOK, &batch)
+	if batch.State != "completed" || batch.Items[0].VersionID == 0 || batch.Items[0].Revision != 2 || batch.Items[0].State != "succeeded" ||
+		batch.Items[1].Reason != "VERSION_CONDITION_FAILED" || batch.Items[2].Reason != "NOT_FOUND" {
+		t.Fatalf("incorrect recovered batch: %+v", batch)
+	}
+	var replayBatch metadata.DeleteBatch
+	request(http.MethodPost, batchPath+"/execute", nil, "", http.StatusOK, &replayBatch)
+	if !bytes.Equal(encode(batch), encode(replayBatch)) {
+		t.Fatalf("execution replay changed the original receipt: %+v and %+v", batch, replayBatch)
+	}
+	request(http.MethodPut, batchPath, encode(selection), "", http.StatusOK, &replayBatch)
+	if !bytes.Equal(encode(batch), encode(replayBatch)) {
+		t.Fatalf("preparation replay changed the processed receipt: %+v and %+v", batch, replayBatch)
+	}
+	selection["items"][1].ExpectedVersion = retried.ID
+	request(http.MethodPut, batchPath, encode(selection), "", http.StatusConflict, nil)
+	var listed []metadata.DeleteBatchSummary
+	request(http.MethodGet, "/v1/buckets/archive-files/delete-batches", nil, "", http.StatusOK, &listed)
+	if len(listed) != 1 || listed[0].ID != batch.ID || listed[0].HandledItems != 3 {
+		t.Fatalf("unexpected batch history: %+v", listed)
+	}
+	request(http.MethodGet, "/v1/audit", nil, "", http.StatusOK, &events)
+	count := 0
+	for _, event := range events {
+		if event.Type == "object_deleted" && event.TargetID == batch.Items[0].VersionID && event.CredentialID != nil && *event.CredentialID == credential.ID {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("expected one deletion audit event by the executing credential, got %d", count)
+	}
+	t.Logf("batch %d recovered after a lost HTTP response; one marker, two rejected versions and one audit", batch.ID)
 	t.Log("12 MiB logical / 24 MiB healthy physical; expired history collected only unshared generations; node drained; damage without a verified source reported explicitly")
 }

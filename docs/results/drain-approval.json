@@ -1,0 +1,12 @@
+{
+  "node_id": 3,
+  "node_name": "storage-c",
+  "state": "draining",
+  "remaining_replicas": 2,
+  "started_at": "2026-11-26T04:15:00.304687Z",
+  "request_reason": "Replace the isolated sample node",
+  "requested_by": "drain_proposer@127.0.0.1",
+  "requested_at": "2026-11-26T04:15:00.190442Z",
+  "approved_by": "drain_approver@127.0.0.1",
+  "approved_at": "2026-11-26T04:15:00.304206Z"
+}

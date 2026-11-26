@@ -24,7 +24,7 @@ const state = {
   token: '', bucket: '', buckets: new Map(), view: 'objects', revision: 0,
   objectCursor: '', uploadBefore: 0, auditBefore: 0, selected: new Map(),
   upload: null, transfer: null, detail: null,
-  bulkBusy: false,
+  bulkBusy: false, batchBefore: 0, batchDraft: null, batchKey: '',
 };
 
 function element(name, content, className) {
@@ -59,7 +59,9 @@ async function request(path, {method = 'GET', json, body, headers = {}, signal} 
   if (!response.ok) {
     const failure = await response.json().catch(() => ({}));
     const detail = failure.missing_parts ? '（' + failure.missing_parts.join('、') + '）' : '';
-    throw new Error((problems[failure.code] || failure.code || 'HTTP ' + response.status) + detail);
+    const error = new Error((problems[failure.code] || failure.code || 'HTTP ' + response.status) + detail);
+    error.status = response.status;
+    throw error;
   }
   return response;
 }
@@ -146,10 +148,12 @@ async function loadObjects(revision, append) {
   }
   const page = await data(bucketAPI('objects', {prefix: byID('prefix').value, versions: history, cursor: state.objectCursor, limit: 40}));
   if (revision !== state.revision) return;
+  const writable = state.buckets.get(state.bucket).can_write;
+  byID('delete-batches').hidden = !writable;
   for (const item of page.items) {
     const box = element('input');
     box.type = 'checkbox';
-    box.hidden = history;
+    box.hidden = history || !writable;
     box.checked = state.selected.has(item.object_key);
     box.setAttribute('aria-label', '选择 ' + item.object_key);
     box.addEventListener('change', () => {
@@ -172,6 +176,62 @@ function selection() {
   byID('selected-count').textContent = '已选 ' + state.selected.size + ' 个对象';
 }
 
+function deleteBatchPath(key = '') {
+  return bucketAPI('delete-batches' + (key ? '/' + encodeURIComponent(key) : ''));
+}
+
+async function loadDeleteBatches(append = false) {
+  const bucket = state.bucket;
+  const path = deleteBatchPath() + '?' + query({before: (append && state.batchBefore) || undefined});
+  const summaries = await data(path);
+  if (state.bucket !== bucket) return;
+  const select = byID('batch-list');
+  const active = Array.from(select.options).find((option) => option.value === state.batchKey);
+  if (!append) select.replaceChildren(new Option('选择批次', ''));
+  for (const entry of summaries) {
+    select.add(new Option('#' + entry.batch_id + ' · ' + stamp(entry.created_at) + ' · ' + entry.handled_items + '/' + entry.total_items, entry.request_key));
+  }
+  if (!append && active?.value && !summaries.some((entry) => entry.request_key === active.value)) select.add(active);
+  select.value = state.batchKey;
+  state.batchBefore = summaries.at(-1)?.batch_id || 0;
+  byID('batch-more').hidden = summaries.length < 25;
+}
+
+function renderDeleteBatch(batch) {
+  const list = byID('bulk-results');
+  state.batchKey = batch?.request_key || '';
+  list.replaceChildren();
+  list.hidden = !batch;
+  byID('batch-execute').hidden = !batch || batch.state === 'completed';
+  if (!batch) {
+    message('batch-note');
+    return;
+  }
+  for (const item of batch.items) {
+    const outcome = item.state === 'succeeded' ? '删除标记 #' + item.delete_marker_id :
+      item.state === 'failed' ? problems[item.reason] || item.reason : '未开始';
+    const result = element('li', item.object_key + ' · 原版本 #' + item.expected_version + ' · ' + outcome);
+    if (item.state === 'failed') result.dataset.level = 'error';
+    list.append(result);
+    if (item.state !== 'not_started' && state.selected.get(item.object_key) === item.expected_version) state.selected.delete(item.object_key);
+  }
+  selection();
+  message('batch-note', '批次 #' + batch.batch_id + ' · 操作凭据 #' + batch.credential_id);
+}
+
+async function withDeleteBatch(action) {
+  if (state.bulkBusy) return;
+  state.bulkBusy = true;
+  const controls = ['bucket', 'remove-selected', 'batch-execute', 'batch-list', 'batch-refresh', 'batch-more'].map(byID);
+  for (const control of controls) control.disabled = true;
+  try {
+    await action();
+  } finally {
+    for (const control of controls) control.disabled = false;
+    state.bulkBusy = false;
+  }
+}
+
 async function openDetails(item) {
   const detail = {item, version: item.version_id, path: bucketAPI('object', {key: item.object_key, version_id: item.version_id})};
   state.detail = detail;
@@ -182,6 +242,7 @@ async function openDetails(item) {
     ['创建时间', stamp(item.created_at)], ['SHA-256', item.sha256 || '—'],
   ]);
   byID('download-row').hidden = !active;
+  byID('download-report').hidden = !state.buckets.get(state.bucket).can_admin;
   byID('integrity-heading').hidden = !active;
   byID('integrity-table').hidden = !active;
   byID('integrity-rows').replaceChildren();
@@ -212,16 +273,20 @@ async function download() {
     await response.body.pipeTo(await destination.createWritable());
   } else {
     const response = await request(detail.path);
-    const local = URL.createObjectURL(await response.blob());
-    const link = element('a');
-    link.href = local;
-    link.download = filename;
-    document.body.append(link);
-    link.click();
-    link.remove();
-    setTimeout(() => URL.revokeObjectURL(local), 30000);
+    saveDownload(await response.blob(), filename);
   }
   message('detail-note', '已校验并传输所选版本');
+}
+
+function saveDownload(blob, filename) {
+  const local = URL.createObjectURL(blob);
+  const link = element('a');
+  link.href = local;
+  link.download = filename;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(local), 30000);
 }
 
 async function loadUploads(revision, append) {
@@ -421,7 +486,7 @@ listen('logout', 'click', () => {
 listen('bucket', 'change', () => {
   state.bucket = byID('bucket').value;
   state.selected.clear();
-  byID('bulk-results').hidden = true;
+  resetDeleteBatches();
   resetUpload();
   return chooseView(state.view);
 });
@@ -446,6 +511,7 @@ listen('bucket-form', 'submit', async (event) => {
       byID('bucket').value = bucket.name;
       state.bucket = bucket.name;
       state.selected.clear();
+      resetDeleteBatches();
       resetUpload();
       await chooseView('objects');
     }
@@ -476,38 +542,73 @@ for (const [id, view] of [['more-objects', 'objects'], ['more-uploads', 'uploads
     try { await loadPage(view, state.revision, true); } finally { byID(id).disabled = false; }
   });
 }
-listen('remove-selected', 'click', async () => {
-  const selected = [...state.selected];
-  if (!selected.length || !confirm('为选中的 ' + selected.length + ' 个对象添加删除标记？')) return;
-  const list = byID('bulk-results');
-  const button = byID('remove-selected');
-  list.replaceChildren();
-  list.hidden = false;
-  button.disabled = true;
-  state.bulkBusy = true;
-  byID('bucket').disabled = true;
+function resetDeleteBatches() {
+  const section = byID('delete-batches');
+  section.open = false;
+  section.hidden = true;
+  byID('batch-list').replaceChildren();
+  byID('batch-more').hidden = true;
+  state.batchBefore = 0;
+  renderDeleteBatch(null);
+  message('batch-note');
+}
+
+listen('delete-batches', 'toggle', () => {
+  if (byID('delete-batches').open && !state.bulkBusy && !byID('batch-list').options.length) return withDeleteBatch(() => loadDeleteBatches());
+}, 'batch-note');
+listen('batch-list', 'change', (event) => withDeleteBatch(async () => {
+  const key = event.target.value;
+  renderDeleteBatch(key ? await data(deleteBatchPath(key)) : null);
+}), 'batch-note');
+listen('batch-refresh', 'click', () => withDeleteBatch(async () => {
+  await loadDeleteBatches();
+  if (state.batchKey) renderDeleteBatch(await data(deleteBatchPath(state.batchKey)));
+}), 'batch-note');
+listen('batch-more', 'click', () => withDeleteBatch(() => loadDeleteBatches(true)), 'batch-note');
+listen('remove-selected', 'click', () => withDeleteBatch(async () => {
+  const items = Array.from(state.selected, ([object_key, expected_version]) => ({object_key, expected_version}));
+  if (items.length > 50) throw new Error('每批最多 50 个对象，请缩小选集');
+  if (items.some((item) => !Number.isSafeInteger(item.expected_version))) throw new Error('请通过 API 指定完整版本号');
+  const previous = state.batchDraft;
+  const payload = JSON.stringify(items);
+  const key = previous?.bucket === state.bucket && previous.payload === payload ? previous.key :
+    'batch-' + Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('');
+  state.batchDraft = {bucket: state.bucket, key, payload};
+  byID('delete-batches').open = true;
+  let batch;
   try {
-    for (const [key, expected] of selected) {
-      const result = element('li');
-      try {
-        if (!Number.isSafeInteger(expected)) throw new Error('请通过 API 指定版本条件');
-        await data(bucketAPI('object', {key, expected_version: expected}), {method: 'DELETE'});
-        state.selected.delete(key);
-        result.textContent = key + ' · 已添加删除标记';
-      } catch (error) {
-        result.textContent = key + ' · ' + error.message;
-        result.dataset.level = 'error';
-      }
-      list.append(result);
-    }
-    if (state.view === 'objects') await chooseView('objects');
-  } finally {
-    button.disabled = false;
-    state.bulkBusy = false;
-    byID('bucket').disabled = false;
+    batch = await data(deleteBatchPath(key), {method: 'PUT', json: {items}});
+  } catch (error) {
+    if (error.status) throw error;
+    batch = await data(deleteBatchPath(key));
   }
-});
+  state.batchDraft = null;
+  renderDeleteBatch(batch);
+  state.selected.clear();
+  selection();
+  await loadDeleteBatches();
+  if (state.view === 'objects') await chooseView('objects');
+}), 'batch-note');
+listen('batch-execute', 'click', () => withDeleteBatch(async () => {
+  if (!state.batchKey || !confirm('为仍未处理的对象添加删除标记？')) return;
+  const path = deleteBatchPath(state.batchKey);
+  try {
+    renderDeleteBatch(await data(path + '/execute', {method: 'POST'}));
+  } catch (error) {
+    if (error.status && error.status < 500) throw error;
+    renderDeleteBatch(await data(path));
+  }
+  await loadDeleteBatches();
+  if (state.view === 'objects') await chooseView('objects');
+}), 'batch-note');
 listen('download', 'click', download, 'detail-note');
+listen('download-report', 'click', async () => {
+  const detail = state.detail;
+  if (!detail) return;
+  const response = await request(bucketAPI('object-report.json', {key: detail.item.object_key, version_id: detail.version}));
+  saveDownload(await response.blob(), 'object-report.json');
+  message('detail-note', '已导出所选版本的副本与用量报告');
+}, 'detail-note');
 listen('upload-form', 'submit', (event) => {
   event.preventDefault();
   if (state.bulkBusy) throw new Error('请等批量操作结束');
