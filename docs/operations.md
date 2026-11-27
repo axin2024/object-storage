@@ -7,6 +7,7 @@
 | `gateway` | `OBJECT_STORAGE_MYSQL_DSN`、`OBJECT_STORAGE_CLUSTER_KEY` | `-listen`、`-spool`，非回环地址使用 TLS |
 | `node` | `OBJECT_STORAGE_NODE_TOKEN` | `-listen`、独占的 `-data`，节点地址限私网 |
 | `maintenance` | `OBJECT_STORAGE_MYSQL_DSN`、`OBJECT_STORAGE_CLUSTER_KEY` | `-spool`，后台抢占数据库中的作业 |
+| `replicate` | 主站的 `OBJECT_STORAGE_MYSQL_DSN`、`OBJECT_STORAGE_CLUSTER_KEY`、`OBJECT_STORAGE_ACCESS_TOKEN` | `-bucket`、`-peer-origin`、`-spool` |
 | `put/get/list` | `OBJECT_STORAGE_ACCESS_TOKEN`、可选 `OBJECT_STORAGE_GATEWAY_URL` | 命令行访问网关 |
 | `migrate` | 迁移账号的 `OBJECT_STORAGE_MYSQL_DSN` | 修改指定 MySQL 库 |
 
@@ -55,3 +56,5 @@ mysql --login-path=object-storage-restore --binary-mode object_storage_restore <
 ## 升级步骤
 
 暂停写入与维护，完成能回读的备份，再用迁移账号运行新二进制的 `migrate`。迁移状态干净后启动新版本网关和维护进程。按样本版本与摘要确认数据。需要回退时按整套备份恢复旧版数据库与节点目录，保留中断迁移现场供诊断。
+
+从 v1.1.0 升级时先停止跨站相关流程，将结构 5 升级至 10。历史桶保留已有版本序号，迁移后可按桶启用配对。双站运行时分别保存数据库、站点签名身份、节点全部字节和切换记录。恢复旧写端时先将其置于隔离网络。 [跨站部署步骤](disaster-recovery.md)

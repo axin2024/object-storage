@@ -478,9 +478,73 @@ func TestMySQLGatewayResumesPartsAndRequiresTwoNodes(t *testing.T) {
 	}
 	t.Logf("block %d repaired from the second verified replica", firstBlock.ID)
 	fixtureSQL("UPDATE object_versions SET prune_after = UTC_TIMESTAMP(6) - INTERVAL 1 SECOND WHERE id = ?", receipts[0].ID)
+	protectionPath := fmt.Sprintf("/v1/buckets/archive-files/versions/%d/archive", receipts[0].ID)
+	deadline := time.Now().UTC().Add(time.Hour)
+	var protection metadata.ArchiveProtection
+	request(http.MethodPut, protectionPath, encode(metadata.ArchiveUpdate{RetainUntil: &deadline}), "", http.StatusOK, &protection)
+	if ok, err := store.PruneVersion(ctx); ok || err != nil {
+		t.Fatalf("unexpired archive was pruned = %t, %v", ok, err)
+	}
+	snapshot, _ := get(http.MethodGet, historical, "", "", http.StatusOK)
+	if digest(snapshot) != *receipts[0].SHA256 {
+		t.Fatal("protected version bytes changed")
+	}
+	if err := exchangeAs(reader.Token, http.MethodPut, protectionPath, encode(metadata.ArchiveUpdate{
+		ExpectedRevision: protection.Revision, FreezeReason: "unauthorized"}), "", http.StatusForbidden, nil); err != nil {
+		t.Fatal(err)
+	}
+	request(http.MethodPut, protectionPath, encode(metadata.ArchiveUpdate{
+		ExpectedRevision: protection.Revision, FreezeReason: "hold fixture for audit"}), "", http.StatusOK, &protection)
+	if protection.FrozenAt == nil {
+		t.Fatal("freeze was not stored")
+	}
+	fixtureSQL("UPDATE archive_protections SET retain_until = UTC_TIMESTAMP(6) - INTERVAL 1 SECOND WHERE id = ?", protection.ID)
+	var release metadata.ArchiveRelease
+	workers.Go(func() {
+		var err error
+		release, err = store.RequestArchiveRelease(ctx, principal, "archive-files", receipts[0].ID, protection.Revision, "withdraw-request", "case closed")
+		if err != nil {
+			t.Error(err)
+		}
+	})
+	workers.Go(func() {
+		if ok, err := store.PruneVersion(ctx); ok || err != nil {
+			t.Errorf("effective freeze did not block concurrent collection = %t, %v", ok, err)
+		}
+	})
+	workers.Wait()
+	if release.ID == 0 {
+		t.Fatal("release approval request was not saved")
+	}
+	if _, err := store.ApproveArchiveRelease(ctx, principal, "archive-files", receipts[0].ID, release.ID, "same-actor"); !errors.Is(err, metadata.ErrForbidden) {
+		t.Fatalf("requester approved own release: %v", err)
+	}
+	reviewer, err := store.IssueCredential(ctx, tenant.Name, "archive-files", "archive-reviewer", metadata.Admin, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reviewerPrincipal, err := store.Authenticate(ctx, reviewer.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	approved, err := store.ApproveArchiveRelease(ctx, reviewerPrincipal, "archive-files", receipts[0].ID, release.ID, "reviewer-confirmed")
+	if err != nil || approved.ApprovedBy == nil || *approved.ApprovedBy != reviewer.ID {
+		t.Fatalf("missing approved release: %+v, %v", approved, err)
+	}
+	var releases []metadata.ArchiveRelease
+	if err := exchangeAs(reader.Token, http.MethodGet, protectionPath+"/releases", nil, "", http.StatusOK, &releases); err != nil ||
+		len(releases) != 1 || releases[0].ID != release.ID || releases[0].ApprovedAt == nil {
+		t.Fatalf("release receipt readback: %+v, %v", releases, err)
+	}
 	if ok, err := store.PruneVersion(ctx); !ok || err != nil {
 		t.Fatalf("prune old version = %t, %v", ok, err)
 	}
+	replayedRelease, err := store.ApproveArchiveRelease(ctx, reviewerPrincipal, "archive-files", receipts[0].ID, release.ID, "reviewer-confirmed")
+	if err != nil || replayedRelease.ID != release.ID {
+		t.Fatalf("approval did not replay after collection: %+v, %v", replayedRelease, err)
+	}
+	t.Logf("archive version=%d lock=%d release=%d sha256=%s requester=%d approver=%d", receipts[0].ID, protection.ID, release.ID,
+		*receipts[0].SHA256, release.RequestedBy, reviewer.ID)
 	get(http.MethodGet, historical, "", "", http.StatusGone)
 	for _, block := range object.Blocks {
 		fixtureSQL("UPDATE blocks SET last_reference_at = UTC_TIMESTAMP(6) - INTERVAL 2 HOUR WHERE id = ?", block.ID)

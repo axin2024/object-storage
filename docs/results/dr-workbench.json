@@ -1,0 +1,36 @@
+[
+  {
+    "phase": "standby",
+    "chrome_version": "158.0.8127.36",
+    "point": 1,
+    "local_versions": [
+      1,
+      100
+    ],
+    "last_page_versions": [
+      51,
+      100
+    ],
+    "known_source_sequence": 104,
+    "gap_range": [
+      101,
+      104
+    ],
+    "only_read_only_drill": true,
+    "download_bytes": 11800,
+    "download_sha256": "ed96d9009421e9fbc6c304fb10dbf2d08f22d63ee5a4afe850cc6a8282ee33cf",
+    "mobile_width": 390
+  },
+  {
+    "phase": "returned",
+    "chrome_version": "158.0.8127.36",
+    "point": 2,
+    "exercise_rows": [
+      "3备站重新接入north-one · 3106无27 ms2026/11/27 14:27:46",
+      "2隔离写端无 · 2106无0 ms2026/11/27 14:27:46",
+      "1提升主站south-one · 2100101–10415 ms2026/11/27 14:27:45"
+    ],
+    "epoch": 3,
+    "checkpoint": 107
+  }
+]

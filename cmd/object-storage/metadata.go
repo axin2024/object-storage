@@ -32,6 +32,11 @@ func runMetadata(ctx context.Context, command string, args []string) error {
 		return err
 	}
 	switch command {
+	case "site-init":
+		if len(args) != 2 {
+			return errors.New("usage: object-storage site-init SITE_ID REGION")
+		}
+		return metadataResult(store.InitializeStorageSite(ctx, args[0], args[1]))
 	case "tenant-create":
 		if len(args) != 2 {
 			return errors.New("usage: object-storage tenant-create TENANT QUOTA_BYTES")

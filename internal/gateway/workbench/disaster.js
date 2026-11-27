@@ -1,0 +1,248 @@
+'use strict';
+
+const dr = {rule: null, page: null, pointID: '', after: 0, preview: null, retries: new Map()};
+const drRole = {primary: '主站', standby: '备站', isolated: '已隔离'};
+const drState = {waiting: '待配对', copying: '追赶中', caught_up: '已追平', lagging: '复制滞后', standby: '备站可读', isolated: '已隔离'};
+const drCheck = {verified: '已核验', incomplete: '无法完整恢复', pending: '待核验', delete_marker: '删除标记',
+  pruned: '内容已回收', damaged: '校验失败'};
+const drEvent = {fence: '隔离写端', promote: '提升主站', rejoin: '备站重新接入'};
+
+function gapLabel(gap) {
+  return gap?.length ? gap.join('–') : '无';
+}
+
+function discardPreview() {
+  dr.preview = null;
+  byID('dr-promote').hidden = true;
+  byID('dr-preview-result').hidden = true;
+  byID('dr-gap-check').checked = false;
+}
+
+function resetDisaster() {
+  Object.assign(dr, {rule: null, page: null, pointID: '', after: 0, preview: null});
+  dr.retries.clear();
+  for (const id of ['dr-offer', 'dr-confirm', 'dr-create-point', 'dr-prefix-form', 'dr-compare', 'dr-fence', 'dr-preview', 'dr-rejoin']) byID(id).reset();
+  byID('dr-ticket').value = '';
+  byID('dr-ticket-panel').hidden = true;
+  discardPreview();
+}
+
+async function optionalDR(path) {
+  try { return await data(path); }
+  catch (error) {
+    if (error.status === 404 || error.status === 409) return null;
+    throw error;
+  }
+}
+
+async function loadDisaster(revision) {
+  if (!state.bucket) return;
+  const [site, progress] = await Promise.all([optionalDR('/v1/site'), optionalDR(bucketAPI('replication/progress'))]);
+  if (revision !== state.revision) return;
+  const rule = progress?.rule;
+  dr.rule = rule;
+  const admin = state.buckets.get(state.bucket)?.can_admin;
+  const ready = Boolean(rule?.paired_at);
+  description(byID('dr-status'), [
+    ['本站', site ? site.site_id + ' · ' + site.region : '尚未初始化'],
+    ['签名公钥', site?.public_key || '—'], ['复制状态', drState[progress?.state] || '待配对'],
+    ['本站角色', drRole[rule?.role] || '独立运行'], ['对端桶', rule ? `${rule.peer.site_id} · ${rule.peer.region} · ${rule.peer.tenant}/${rule.peer.bucket}` : '—'],
+    ['规则修订', rule?.rule_rev ?? '—'], ['写入代际', rule?.write_epoch ?? '—'],
+    ['初始快照水位', rule?.snapshot_seq ?? '—'], ['复制处理水位', ready ? progress.processed_seq : '—'],
+    ['最后无缺口水位', ready ? progress.gap_free_seq : '—'],
+    ['本站末序号', rule?.local_seq ?? '—'], ['最早待复制', progress?.next_seq ?? '—'],
+    ['待复制时间', progress?.oldest_pending_ms === undefined ? '—' : (progress.oldest_pending_ms / 1000).toFixed(2) + ' 秒'],
+    ['最后确认', stamp(rule?.last_copied_at)], ['已记录的缺口', progress?.retired_gaps.map(gapLabel).join('、') || '无'],
+    ['缺失片号', progress?.missing_parts.join('、') || '无已知缺片'],
+    ['缺失分片摘要', progress?.missing_hashes.join('、') || '—'],
+    ['上次复制问题', {PEER_COPY_FAILED: '对端复制失败', SOURCE_DATA_UNAVAILABLE: '源数据无可核验副本'}[rule?.last_error] || '—'],
+  ]);
+  byID('dr-pairing').hidden = !site || !admin || ready;
+  byID('dr-confirm').hidden = !rule;
+  byID('dr-offer').hidden = !admin;
+  byID('dr-retry').hidden = !admin || !ready || rule.role !== 'primary' || !progress.next_seq;
+  if (progress?.next_seq) byID('dr-retry-seq').value = progress.next_seq;
+  byID('dr-catalog').hidden = !ready;
+  byID('dr-create-point').hidden = !admin;
+  byID('dr-switch').hidden = !ready;
+  byID('dr-fence').hidden = !admin || !ready || rule.role === 'standby';
+  byID('dr-rejoin').hidden = !admin || !ready || rule.role !== 'isolated';
+  byID('dr-preview').hidden = !ready || rule.role !== 'standby';
+  byID('dr-exercises').hidden = !ready;
+  if (!ready) return;
+  const [points, reports] = await Promise.all([data(bucketAPI('recovery-points', {limit: 100})),
+    data(bucketAPI('replication/exercises', {limit: 100}))]);
+  if (revision !== state.revision) return;
+  const choices = byID('dr-point');
+  choices.replaceChildren(...points.map(point => new Option(
+    `#${point.recovery_point_id} · 水位 ${point.checkpoint_seq} · ${drCheck[point.state]}`, point.recovery_point_id)));
+  if (points.some(point => String(point.recovery_point_id) === dr.pointID)) choices.value = dr.pointID;
+  else dr.pointID = choices.value;
+  byID('dr-open-point').hidden = !points.length;
+  const entries = byID('dr-reports');
+  entries.replaceChildren();
+  for (const report of reports) {
+    row(entries, [report.exercise_id, drEvent[report.action], `${report.active_site || '无'} · ${report.write_epoch}`, report.checkpoint,
+      gapLabel(report.gap_range), report.elapsed_ms + ' ms', stamp(report.recorded_at)]);
+  }
+  if (!reports.length) empty(entries, 7, '暂无演练记录');
+  if (dr.pointID) await openDRPoint(dr.pointID, 0, revision);
+  else byID('dr-manifest').hidden = true;
+}
+
+function drTicket(label, ticket) {
+  byID('dr-ticket-label').textContent = label;
+  byID('dr-ticket').value = ticket;
+  byID('dr-ticket-panel').hidden = false;
+}
+
+function pointAPI(resource = '', params) {
+  if (!dr.pointID) throw new Error('请打开一个恢复点');
+  return bucketAPI('recovery-points/' + dr.pointID + resource, params);
+}
+
+async function openDRPoint(point, after = 0, revision = state.revision) {
+  const next = point !== dr.pointID;
+  if (next) byID('dr-prefix').value = '';
+  dr.pointID = point;
+  discardPreview();
+  const page = await data(pointAPI('', {prefix: byID('dr-prefix').value, limit: 50, after: after || ''}));
+  if (revision !== state.revision || point !== dr.pointID) return;
+  dr.page = page;
+  dr.after = after;
+  const item = page.point;
+  const pending = item.state === 'pending';
+  const table = byID('dr-entries');
+  table.replaceChildren();
+  description(byID('dr-point-status'), [
+    ['恢复点', '#' + item.recovery_point_id], ['核验状态', drCheck[item.state] + (item.active ? '' : ' · 已过期')],
+    ['确认水位', item.checkpoint_seq], ['核验水位', item.verified_seq], ['清单摘要', item.manifest_hash],
+    ['版本数', item.version_count], ['已核验对象', item.verified_objects], ['删除标记', item.delete_markers],
+    ['已回收对象', item.pruned_objects], ['受损对象', item.damaged_objects], ['有效至', stamp(item.expires_at)],
+  ]);
+  for (const entry of page.entries) row(table, [entry.source_seq, entry.object_key, size(entry.bytes), drCheck[entry.result]]);
+  if (!page.entries.length) empty(table, 4, '此页无匹配版本');
+  byID('dr-verify').hidden = !pending || !item.active || !state.buckets.get(state.bucket)?.can_admin;
+  byID('dr-restore').hidden = pending || !item.active || !page.entries.length;
+  byID('dr-attest').hidden = pending;
+  byID('dr-compare').hidden = pending;
+  byID('dr-more').hidden = !page.next;
+  byID('dr-manifest').hidden = false;
+  message('dr-comparison');
+}
+
+async function drSubmit(path, payload, action) {
+  const identity = path + ' ' + JSON.stringify(payload);
+  if (action && !dr.retries.has(identity)) dr.retries.set(identity, action + '-' + crypto.randomUUID());
+  const result = await data(path, {method: 'POST', json: payload,
+    headers: action ? {'Idempotency-Key': dr.retries.get(identity)} : {}});
+  if (action) dr.retries.delete(identity);
+  return result;
+}
+
+function submitDR(form, handler) {
+  listen(form, 'submit', async (event) => {
+    event.preventDefault();
+    const submitter = event.submitter;
+    submitter.disabled = true;
+    try { await handler(); } finally { submitter.disabled = false; }
+  });
+}
+
+submitDR('dr-offer', async () => {
+  const offer = await drSubmit(bucketAPI('replication/offer'), {role: byID('dr-role').value, hash: 'sha256', peer: {
+    site_id: byID('dr-peer-site').value.trim(), region: byID('dr-peer-region').value.trim(),
+    tenant: byID('dr-peer-tenant').value.trim(), bucket: byID('dr-peer-bucket').value.trim(),
+    public_key: byID('dr-peer-key').value.trim(),
+  }});
+  drTicket('本站配对凭据 · 有效至 ' + stamp(offer.expires_at), offer.ticket);
+  await reloadDR();
+});
+submitDR('dr-confirm', async () => {
+  await drSubmit(bucketAPI('replication/confirm'), {peer_ticket: byID('dr-peer-ticket').value.trim(), expected_revision: dr.rule?.rule_rev});
+  byID('dr-confirm').reset();
+  await reloadDR();
+});
+submitDR('dr-retry', async () => {
+  await drSubmit(bucketAPI('replication/retry'), {source_seq: byID('dr-retry-seq').valueAsNumber});
+  await reloadDR();
+});
+submitDR('dr-create-point', async () => {
+  const checkpoint = byID('dr-create-checkpoint').valueAsNumber;
+  const point = await drSubmit(bucketAPI('recovery-points'), {prefix: byID('dr-create-prefix').value,
+    checkpoint_seq: Number.isNaN(checkpoint) ? undefined : checkpoint});
+  byID('dr-prefix').value = '';
+  dr.pointID = String(point.recovery_point_id);
+  await reloadDR();
+});
+submitDR('dr-open-point', () => openDRPoint(byID('dr-point').value));
+submitDR('dr-prefix-form', () => openDRPoint(dr.pointID));
+listen('dr-more', 'click', () => openDRPoint(dr.pointID, dr.page.next));
+listen('dr-verify', 'click', async () => {
+  const button = byID('dr-verify');
+  button.disabled = true;
+  try {
+    await drSubmit(pointAPI('/verify'), {verified_seq: dr.page.point.verified_seq, limit: 32});
+    await reloadDR();
+  } finally { button.disabled = false; }
+});
+listen('dr-attest', 'click', async () => {
+  const result = await data(pointAPI('/attestation'));
+  drTicket('恢复点对账凭据', result.attestation);
+});
+submitDR('dr-compare', async () => {
+  const report = await drSubmit(pointAPI('/compare'), {peer_attestation: byID('dr-peer-attestation').value.trim()});
+  message('dr-comparison',
+    `清单摘要${report.manifests_match ? '一致' : '有差异'}。本站 ${report.local.version_count} 个版本、${report.local.delete_markers} 个删除标记、${report.local.damaged_objects} 个受损对象。对端 ${report.peer.version_count} 个版本、${report.peer.delete_markers} 个删除标记、${report.peer.damaged_objects} 个受损对象。`,
+    !report.manifests_match || !report.both_complete);
+});
+listen('dr-restore', 'click', async () => {
+  const url = pointAPI('/restore.zip', {prefix: byID('dr-prefix').value, after: dr.after || ''});
+  const name = `recovery-${dr.pointID}-${dr.after}.zip`;
+  const bytes = dr.page.entries.reduce((sum, entry) => sum + (entry.result === 'verified' ? entry.bytes : 0), 0);
+  if (bytes > 64 * MiB) {
+    if (!window.showSaveFilePicker) throw new Error('此页超过 64 MiB，请缩小前缀范围或用 API 下载。');
+    const destination = await window.showSaveFilePicker({suggestedName: name});
+    const response = await request(url);
+    await response.body.pipeTo(await destination.createWritable());
+  } else saveDownload(await (await request(url)).blob(), name);
+});
+submitDR('dr-fence', async () => {
+  const receipt = await drSubmit(bucketAPI('replication/fence'), {expected_epoch: dr.rule.write_epoch, reason: byID('dr-fence-reason').value}, 'fence');
+  byID('dr-fence').reset();
+  drTicket('隔离凭据 · 15 分钟内用于对端切换', receipt.isolation_receipt);
+  await reloadDR();
+});
+for (const id of ['dr-known-high', 'dr-isolation']) listen(id, 'input', discardPreview);
+submitDR('dr-preview', async () => {
+  const proof = byID('dr-isolation').value.trim();
+  const result = await drSubmit(pointAPI('/preview'), {known_source_high_water: byID('dr-known-high').valueAsNumber || 0,
+    isolation_receipt: proof});
+  dr.preview = {...result, proof};
+  description(byID('dr-preview-result'), [
+    ['源站末序号', result.known_source_high_water || '未知'], ['可确认水位', result.point.checkpoint_seq],
+    ['待核区间', gapLabel(result.gap_range)], ['已核验对象', result.confirmed_objects],
+    ['操作范围', result.can_promote ? '可提升为写站' : '只读演练'],
+  ]);
+  byID('dr-preview-result').hidden = false;
+  byID('dr-promote').hidden = !result.can_promote;
+});
+submitDR('dr-promote', async () => {
+  if (!dr.preview?.can_promote) return;
+  const receipt = await drSubmit(pointAPI('/promote'), {expected_epoch: dr.preview.rule.write_epoch,
+    isolation_receipt: dr.preview.proof, accepted_gap: dr.preview.gap_range}, 'promote');
+  drTicket('提升凭据 · 用于原站以备站身份重新接入', receipt.promotion_receipt);
+  byID('dr-preview').reset();
+  await reloadDR();
+});
+submitDR('dr-rejoin', async () => {
+  await drSubmit(bucketAPI('replication/rejoin'), {expected_epoch: dr.rule.write_epoch,
+    promotion_receipt: byID('dr-promotion').value.trim()}, 'rejoin');
+  byID('dr-rejoin').reset();
+  await reloadDR();
+});
+
+async function reloadDR() {
+  await refreshBuckets();
+  if (state.view === 'disaster') await chooseView('disaster');
+}

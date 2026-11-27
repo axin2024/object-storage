@@ -24,6 +24,7 @@ func runClient(ctx context.Context, command string, args []string) error {
 	switch command {
 	case "put":
 		session := flags.String("upload-id", "", "resume this upload session")
+		epoch := flags.Uint64("write-epoch", 0, "required for a new upload to a replicated bucket")
 		partSize := flags.Int64("part-size", 0, "chunk size in bytes, zero uses the automatic layout")
 		expected := flags.String("if-version", "", "current version ID, zero requires an absent object")
 		if err := flags.Parse(args); err != nil {
@@ -32,7 +33,7 @@ func runClient(ctx context.Context, command string, args []string) error {
 		if flags.NArg() != 3 || *partSize < 0 {
 			return errors.New("usage: object-storage put [options] BUCKET KEY FILE")
 		}
-		options := client.UploadOptions{Session: *session, PartSize: *partSize, OnSession: func(id string) {
+		options := client.UploadOptions{Session: *session, PartSize: *partSize, WriteEpoch: *epoch, OnSession: func(id string) {
 			fmt.Fprintf(os.Stderr, "Upload session %s\n", id)
 		}}
 		if *expected != "" {

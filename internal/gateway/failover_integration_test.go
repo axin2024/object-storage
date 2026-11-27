@@ -1,0 +1,275 @@
+package gateway
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/axin2024/object-storage/internal/cluster"
+	"github.com/axin2024/object-storage/internal/metadata"
+)
+
+func TestMySQLFailoverFrom100AndReverse104WithWriteEpochs(t *testing.T) {
+	primaryDSN, peerDSN := os.Getenv("OBJECT_STORAGE_TEST_MYSQL_DSN"), os.Getenv("OBJECT_STORAGE_TEST_PEER_DSN")
+	if primaryDSN == "" || peerDSN == "" {
+		t.Skip("set two isolated MySQL DSNs to test failover")
+	}
+	if primaryDSN == peerDSN || peerDSN == os.Getenv("OBJECT_STORAGE_TEST_UPGRADE_DSN") {
+		t.Fatal("expected two independent site databases")
+	}
+	a := newReplicaFixture(t, primaryDSN, "north-one", "north", "continuity-source", "continuity")
+	b := newReplicaFixture(t, peerDSN, "south-one", "south", "continuity-standby", "continuity")
+	ctx := t.Context()
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
+	handlerA, handlerB := Handler(a.store, a.controller, logger), Handler(b.store, b.controller, logger)
+	serverA, serverB := httptest.NewServer(handlerA), httptest.NewServer(handlerB)
+	t.Cleanup(serverA.Close)
+	t.Cleanup(serverB.Close)
+	offerA, err := a.store.PrepareReplicationPair(ctx, a.actor, a.Bucket,
+		metadata.ReplicationPairInput{Peer: b.SiteBucket, Role: "primary", Hash: "sha256"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	offerB, err := b.store.PrepareReplicationPair(ctx, b.actor, b.Bucket,
+		metadata.ReplicationPairInput{Peer: a.SiteBucket, Role: "standby", Hash: "sha256"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.store.ConfirmReplicationPair(ctx, a.actor, a.Bucket, offerB.Ticket, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.store.ConfirmReplicationPair(ctx, b.actor, b.Bucket, offerA.Ticket, 1); err != nil {
+		t.Fatal(err)
+	}
+	const object = "journal/current.bin"
+	uploadPart := func(writeCtx context.Context, site replicaFixture, data []byte) (metadata.Upload, metadata.CompletionRequest) {
+		t.Helper()
+		upload, err := site.store.BeginUpload(writeCtx, site.actor, site.Bucket, object, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		part, err := site.controller.PutPart(writeCtx, site.actor, upload.Key,
+			cluster.PartInput{Number: 1, Size: int64(len(data))}, bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return upload, metadata.CompletionRequest{Parts: []metadata.CompletionPart{{Number: 1, SHA256: part.SHA256}}}
+	}
+	write := func(site replicaFixture, epoch uint64, value int) {
+		t.Helper()
+		writeCtx := metadata.WithWriteEpoch(ctx, epoch)
+		upload, manifest := uploadPart(writeCtx, site, fmt.Appendf(nil, "journal record %03d", value))
+		if _, err := site.controller.Complete(writeCtx, site.actor, upload.Key, manifest); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for number := 1; number <= 104; number++ {
+		write(a, 1, number)
+	}
+	open, oldManifest := uploadPart(metadata.WithWriteEpoch(ctx, 1), a, []byte("old source in-flight"))
+	copyTo := func(source replicaFixture, targetURL string, limit int) (metadata.ReplicationRule, error) {
+		t.Helper()
+		sender, err := cluster.NewReplicationSender(source.controller, targetURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sender.Close()
+		return sender.Copy(ctx, source.actor, source.Bucket, limit)
+	}
+	rule, err := copyTo(a, serverB.URL, 100)
+	if err != nil || rule.LocalSequence != 104 || rule.Acknowledged != 100 {
+		t.Fatalf("initial fault boundary: %+v %v", rule, err)
+	}
+
+	client := &http.Client{Timeout: 30 * time.Second}
+	exchange := func(server *httptest.Server, site replicaFixture, method, path, key string, epoch uint64, input any, want int, output any) []byte {
+		t.Helper()
+		raw, err := json.Marshal(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, server.URL+path, bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+site.token)
+		if key != "" {
+			req.Header.Set("Idempotency-Key", key)
+		}
+		if epoch != 0 {
+			req.Header.Set("X-Write-Epoch", fmt.Sprint(epoch))
+		}
+		start := time.Now()
+		res, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		body, err := io.ReadAll(res.Body)
+		if err != nil || res.StatusCode != want {
+			t.Fatalf("%s %s got %d want %d: %s (%v)", method, path, res.StatusCode, want, body, err)
+		}
+		if output != nil {
+			if err := json.Unmarshal(body, output); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Logf("site=%s method=%s path=%s status=%d duration_ms=%.2f", site.ID, method, path, want,
+			float64(time.Since(start).Microseconds())/1000)
+		return body
+	}
+	pathA, pathB := "/v1/buckets/"+a.Bucket, "/v1/buckets/"+b.Bucket
+	build := func(server *httptest.Server, site replicaFixture, path string, checkpoint uint64) metadata.RecoveryPoint {
+		t.Helper()
+		var point metadata.RecoveryPoint
+		exchange(server, site, http.MethodPost, path+"/recovery-points", "", 0,
+			map[string]uint64{"checkpoint_seq": checkpoint}, http.StatusAccepted, &point)
+		exchange(server, site, http.MethodPost, fmt.Sprintf("%s/recovery-points/%d/verify", path, point.ID), "", 0,
+			map[string]int{"verified_seq": 0, "limit": 128}, http.StatusOK, &point)
+		return point
+	}
+	before := build(serverB, b, pathB, 100)
+	pointPath := fmt.Sprintf("%s/recovery-points/%d", pathB, before.ID)
+	var preview metadata.FailoverPreview
+	exchange(serverB, b, http.MethodPost, pointPath+"/preview", "", 0,
+		map[string]uint64{"known_source_high_water": 104}, http.StatusOK, &preview)
+	if preview.CanPromote || preview.IsolationVerified || preview.ConfirmedReadable != 100 || !slices.Equal(preview.Gap, []uint64{101, 104}) {
+		t.Fatalf("read-only recovery without isolation proof: %+v", preview)
+	}
+	runDRBrowser(t, "standby", serverB, b.token, before.ID)
+	exchange(serverB, b, http.MethodPost, pointPath+"/promote", "no-proof", 0,
+		metadata.PromoteInput{Epoch: 1, Isolation: "unverified", Gap: []uint64{101, 104}}, http.StatusConflict, nil)
+	var malformed problem
+	exchange(serverB, b, http.MethodPost, pointPath+"/promote", "missing-gap", 0,
+		metadata.PromoteInput{Epoch: 1, Isolation: "unverified"}, http.StatusUnprocessableEntity, &malformed)
+	if malformed.Field != "accepted_gap" {
+		t.Fatalf("invalid request field: %+v", malformed)
+	}
+	var firstFence metadata.FailoverReceipt
+	exchange(serverA, a, http.MethodPost, pathA+"/replication/fence", "isolate-a", 0,
+		metadata.FenceInput{Epoch: 1, Reason: "simulated network loss after sequence 104"}, http.StatusOK, &firstFence)
+	serverA.Close()
+	exchange(serverB, b, http.MethodPost, pointPath+"/preview", "", 0,
+		map[string]string{"isolation_receipt": firstFence.Isolation}, http.StatusOK, &preview)
+	if !preview.CanPromote || !preview.IsolationVerified || !slices.Equal(preview.Gap, []uint64{101, 104}) {
+		t.Fatalf("durably isolated source at 104: %+v", preview)
+	}
+	var promoted, replay metadata.FailoverReceipt
+	input := metadata.PromoteInput{Epoch: 1, Isolation: firstFence.Isolation, Gap: []uint64{101, 104}}
+	exchange(serverB, b, http.MethodPost, pointPath+"/promote", "promote-b", 0, input, http.StatusOK, &promoted)
+	exchange(serverB, b, http.MethodPost, pointPath+"/promote", "promote-b", 0, input, http.StatusOK, &replay)
+	input.Gap = []uint64{101, 103}
+	exchange(serverB, b, http.MethodPost, pointPath+"/promote", "promote-b", 0, input, http.StatusConflict, nil)
+	if promoted.ID != replay.ID || promoted.Epoch != 2 || promoted.Checkpoint != 100 || promoted.Owner != b.ID || promoted.SourceHigh != 104 {
+		t.Fatalf("promotion: %+v / replay %+v", promoted, replay)
+	}
+	var page metadata.RecoveryEntryPage
+	exchange(serverB, b, http.MethodGet, pointPath+"?limit=128", "", 0, nil, http.StatusOK, &page)
+	if len(page.Entries) != 100 || page.Entries[99].Sequence != 100 {
+		t.Fatalf("the recovery point must only show up to 100: checkpoint=%d entries=%d", page.Point.Checkpoint, len(page.Entries))
+	}
+	serverA = httptest.NewServer(handlerA)
+	t.Cleanup(serverA.Close)
+	var stale problem
+	exchange(serverA, a, http.MethodPost, "/v1/uploads/"+open.Key+"/complete", "", 1, oldManifest, http.StatusConflict, &stale)
+	if stale.Code != "WRITE_EPOCH_CONFLICT" {
+		t.Fatalf("old upload after reconnect: %+v", stale)
+	}
+	var rejoined metadata.FailoverReceipt
+	exchange(serverA, a, http.MethodPost, pathA+"/replication/rejoin", "join-a", 0,
+		metadata.RejoinInput{Epoch: 1, Promotion: promoted.Promotion}, http.StatusOK, &rejoined)
+	if rejoined.Epoch != 2 || rejoined.Checkpoint != 104 || rejoined.Owner != b.ID {
+		t.Fatalf("rejoined old writer: %+v", rejoined)
+	}
+	exchange(serverA, a, http.MethodPost, pathA+"/uploads", "", 2,
+		map[string]string{"object_key": "journal/rejected"}, http.StatusConflict, &stale)
+	current := exchange(serverA, a, http.MethodGet, pathA+"/object?key="+object, "", 0, nil, http.StatusOK, nil)
+	if string(current) != "journal record 100" {
+		t.Fatalf("old source exposed quarantined data: %q", current)
+	}
+	write(b, 2, 105)
+	write(b, 2, 106)
+	rule, err = copyTo(b, serverA.URL, 1)
+	if err != nil || rule.Acknowledged != 105 {
+		t.Fatalf("initial reverse checkpoint: %+v %v", rule, err)
+	}
+	var interrupted atomic.Bool
+	reverse := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/106/parts/1") && interrupted.CompareAndSwap(false, true) {
+			_, _ = io.CopyN(io.Discard, r.Body, 4)
+			panic(http.ErrAbortHandler)
+		}
+		handlerA.ServeHTTP(w, r)
+	}))
+	t.Cleanup(reverse.Close)
+	if rule, err := copyTo(b, reverse.URL, 1); err == nil || rule.Acknowledged != 105 || !interrupted.Load() {
+		t.Fatalf("reverse link did not stop at persisted checkpoint 105: %+v %v", rule, err)
+	}
+	reverse.Close()
+	rule, err = copyTo(b, serverA.URL, 5)
+	if err != nil || rule.Acknowledged != 106 {
+		t.Fatalf("reverse resumed at checkpoint 106: %+v %v", rule, err)
+	}
+	for range 2 {
+		if rule, err := copyTo(b, serverA.URL, 5); err != nil || rule.Acknowledged != 106 {
+			t.Fatalf("reverse replay: %+v %v", rule, err)
+		}
+	}
+	sourcePoint, standbyPoint := build(serverB, b, pathB, 106), build(serverA, a, pathA, 106)
+	if sourcePoint.Manifest != standbyPoint.Manifest || standbyPoint.Objects != 102 || sourcePoint.Objects != 102 {
+		t.Fatalf("reverse histories differ: %+v / %+v", sourcePoint, standbyPoint)
+	}
+	var secondFence, returned, joinB metadata.FailoverReceipt
+	exchange(serverB, b, http.MethodPost, pathB+"/replication/fence", "isolate-b", 0,
+		metadata.FenceInput{Epoch: 2, Reason: "planned return after reverse catch-up"}, http.StatusOK, &secondFence)
+	exchange(serverA, a, http.MethodPost, fmt.Sprintf("%s/recovery-points/%d/promote", pathA, standbyPoint.ID), "return-a", 0,
+		metadata.PromoteInput{Epoch: 2, Isolation: secondFence.Isolation, Gap: []uint64{}}, http.StatusOK, &returned)
+	exchange(serverB, b, http.MethodPost, pathB+"/replication/rejoin", "join-b", 0,
+		metadata.RejoinInput{Epoch: 2, Promotion: returned.Promotion}, http.StatusOK, &joinB)
+	if returned.Epoch != 3 || returned.Checkpoint != 106 || returned.Owner != a.ID || len(returned.Gap) != 0 || joinB.Epoch != 3 {
+		t.Fatalf("return: %+v / %+v", returned, joinB)
+	}
+	var reports []metadata.FailoverReceipt
+	exchange(serverB, b, http.MethodGet, pathB+"/replication/exercises", "", 0, nil, http.StatusOK, &reports)
+	if len(reports) != 3 || reports[2].ID != promoted.ID || !slices.Equal(reports[2].Gap, []uint64{101, 104}) {
+		t.Fatalf("persisted exercise report: %+v", reports)
+	}
+	write(a, 3, 107)
+	rule, err = copyTo(a, serverB.URL, 1)
+	if err != nil || rule.Acknowledged != 107 {
+		t.Fatalf("original site writes and replicates after planned return: %+v %v", rule, err)
+	}
+	runDRBrowser(t, "returned", serverB, b.token, sourcePoint.ID)
+	t.Logf("exercise_id=%d point=%d complete=100 source_high=104 gap=%v epoch=2 duration_ms=%d reverse_before=105 reverse_after=106 returned_epoch=3 returned_checkpoint=106 manifests_sha256=%s verified_versions_each=102 post_return_checkpoint=%d",
+		promoted.ID, before.ID, promoted.Gap, promoted.ElapsedMS, standbyPoint.Manifest, rule.Acknowledged)
+}
+
+func runDRBrowser(t *testing.T, phase string, server *httptest.Server, token string, point uint64) {
+	t.Helper()
+	script := os.Getenv("OBJECT_STORAGE_DR_BROWSER_SCRIPT")
+	if script == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 55*time.Second)
+	defer cancel()
+	command := exec.CommandContext(ctx, "node", script, phase)
+	command.Env = append(os.Environ(), "OBJECT_STORAGE_DR_BROWSER_ORIGIN="+server.URL, "OBJECT_STORAGE_DR_BROWSER_TOKEN="+token,
+		fmt.Sprintf("OBJECT_STORAGE_DR_BROWSER_POINT=%d", point))
+	result, err := command.CombinedOutput()
+	if err != nil {
+		t.Fatalf("workbench %s: %v %s", phase, err, result)
+	}
+	t.Logf("workbench phase %s: %s", phase, bytes.TrimSpace(result))
+}

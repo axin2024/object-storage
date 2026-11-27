@@ -38,6 +38,7 @@ jobs:
           test -z "$(gofmt -l cmd internal)"
           go vet ./...
           node --check internal/gateway/workbench/workbench.js
+          node --check internal/gateway/workbench/disaster.js
       - name: Create isolated test and upgrade schemas
         env:
           MYSQL_CONTAINER: ${{ job.services.mysql.id }}
@@ -45,9 +46,11 @@ jobs:
           docker exec -i -e MYSQL_PWD=local-ci-root-only "$MYSQL_CONTAINER" mysql --user=root <<'SQL'
           CREATE DATABASE object_storage_test_ci CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin;
           CREATE DATABASE object_storage_test_upgrade CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin;
+          CREATE DATABASE object_storage_test_peer CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin;
           CREATE USER 'storage_test'@'%' IDENTIFIED BY 'local-ci-app-only';
           GRANT ALL PRIVILEGES ON object_storage_test_ci.* TO 'storage_test'@'%';
           GRANT ALL PRIVILEGES ON object_storage_test_upgrade.* TO 'storage_test'@'%';
+          GRANT ALL PRIVILEGES ON object_storage_test_peer.* TO 'storage_test'@'%';
           SQL
       - name: Run MySQL, replica and upgrade tests
         env:
@@ -55,6 +58,7 @@ jobs:
         run: |
           export OBJECT_STORAGE_TEST_MYSQL_DSN="storage_test:local-ci-app-only@tcp(127.0.0.1:$MYSQL_TEST_PORT)/object_storage_test_ci"
           export OBJECT_STORAGE_TEST_UPGRADE_DSN="storage_test:local-ci-app-only@tcp(127.0.0.1:$MYSQL_TEST_PORT)/object_storage_test_upgrade"
+          export OBJECT_STORAGE_TEST_PEER_DSN="storage_test:local-ci-app-only@tcp(127.0.0.1:$MYSQL_TEST_PORT)/object_storage_test_peer"
           go test -race -count=1 -timeout 10m -v ./...
       - name: Build standalone binaries
         run: |

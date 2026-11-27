@@ -40,6 +40,7 @@ type deleteBatchRecord struct {
 	DeleteBatch
 	digest   []byte
 	nextItem int
+	epoch    uint64
 }
 
 type DeleteBatchSummary struct {
@@ -108,8 +109,15 @@ func (s *Store) PrepareDeleteBatch(ctx context.Context, principal Principal, buc
 	if err != nil {
 		return DeleteBatch{}, err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO object_delete_batches (tenant_id, bucket_id, credential_id, request_key, request_digest, items)
-		VALUES (?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE id = id`, principal.tenant, bucketID, principal.credential, key, digest[:], encoded); err != nil {
+	if err := lockTenant(ctx, tx, principal.tenant); err != nil {
+		return DeleteBatch{}, err
+	}
+	epoch, err := guardBucketWriter(ctx, tx, bucketID, requestWriteEpoch(ctx), false)
+	if err != nil {
+		return DeleteBatch{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO object_delete_batches (tenant_id, bucket_id, credential_id, request_key, request_digest, items, write_epoch)
+		VALUES (?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE id = id`, principal.tenant, bucketID, principal.credential, key, digest[:], encoded, epoch); err != nil {
 		return DeleteBatch{}, err
 	}
 	record, err := loadDeleteBatch(ctx, tx, principal, bucketID, bucket, key, false)
@@ -167,6 +175,9 @@ func (s *Store) executeDeleteItem(ctx context.Context, principal Principal, buck
 	if err != nil {
 		return false, err
 	}
+	if err := lockTenant(ctx, tx, principal.tenant); err != nil {
+		return false, err
+	}
 	record, err := loadDeleteBatch(ctx, tx, principal, bucketID, bucket, key, true)
 	if err != nil {
 		return false, err
@@ -174,7 +185,7 @@ func (s *Store) executeDeleteItem(ctx context.Context, principal Principal, buck
 	if record.nextItem == len(record.Items) {
 		return true, tx.Commit()
 	}
-	if err := lockTenant(ctx, tx, principal.tenant); err != nil {
+	if _, err := guardBucketWriter(ctx, tx, bucketID, record.epoch, true); err != nil {
 		return false, err
 	}
 	if err := applyDeleteBatchItem(ctx, tx, principal, bucketID, &record.Items[record.nextItem]); err != nil {
@@ -210,13 +221,13 @@ func readableBatchBucket(ctx context.Context, tx *sql.Tx, principal Principal, b
 func loadDeleteBatch(ctx context.Context, tx *sql.Tx, principal Principal, bucketID uint64, bucket, key string, lock bool) (deleteBatchRecord, error) {
 	record := deleteBatchRecord{DeleteBatch: DeleteBatch{Key: key, Bucket: bucket, CredentialID: principal.credential}}
 	var encoded []byte
-	statement := `SELECT id, request_digest, items, next_item, created_at, updated_at FROM object_delete_batches
+	statement := `SELECT id, request_digest, items, next_item, created_at, updated_at, write_epoch FROM object_delete_batches
 		WHERE tenant_id = ? AND bucket_id = ? AND credential_id = ? AND request_key = ?`
 	if lock {
 		statement += ` FOR UPDATE`
 	}
 	err := tx.QueryRowContext(ctx, statement, principal.tenant, bucketID, principal.credential, key).
-		Scan(&record.ID, &record.digest, &encoded, &record.nextItem, &record.CreatedAt, &record.UpdatedAt)
+		Scan(&record.ID, &record.digest, &encoded, &record.nextItem, &record.CreatedAt, &record.UpdatedAt, &record.epoch)
 	if err != nil {
 		return deleteBatchRecord{}, lookupError("read deletion batch", err)
 	}

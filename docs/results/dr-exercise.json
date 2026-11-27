@@ -1,0 +1,22 @@
+{
+  "format": "object-storage/dr-exercise-v1",
+  "executed_on": "2026-11-27",
+  "timezone": "Asia/Shanghai",
+  "exercise_id": 1,
+  "recovery_point_id": 1,
+  "complete_sequence": 100,
+  "original_source_high": 104,
+  "accepted_gap": [
+    101,
+    104
+  ],
+  "promoted_epoch": 2,
+  "isolation_to_promotion_ms": 15,
+  "reverse_checkpoint_before_restart": 105,
+  "reverse_checkpoint_after_restart": 106,
+  "returned_epoch": 3,
+  "returned_checkpoint": 106,
+  "shared_manifest_sha256": "3d033fc5acc73b2dfe5457aa8310105a3404b2c76b3c36125a60b21084845413",
+  "verified_versions_each": 102,
+  "post_return_replication_checkpoint": 107
+}

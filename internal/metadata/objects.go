@@ -60,7 +60,7 @@ func (s *Store) Object(ctx context.Context, principal Principal, bucket, key str
 
 func loadObjectVersion(ctx context.Context, tx *sql.Tx, tenant, bucket uint64, key string, versionID uint64) (Version, error) {
 	return scanVersion(tx.QueryRowContext(ctx, versionSelect+` WHERE h.tenant_id = ? AND h.bucket_id = ?
-		AND h.object_key = ? AND v.id = IF(? = 0, h.current_version_id, ?)`, tenant, bucket, key, versionID, versionID))
+		AND h.object_key = ? AND v.id = IF(? = 0, h.current_version_id, ?) AND v.quarantined_at IS NULL`, tenant, bucket, key, versionID, versionID))
 }
 
 func loadObjectBlocks(ctx context.Context, tx *sql.Tx, tenant uint64, version Version) ([]ManifestBlock, error) {
@@ -111,6 +111,9 @@ func (s *Store) DeleteObject(ctx context.Context, principal Principal, bucket, k
 		return Version{}, err
 	}
 	if err := lockTenant(ctx, tx, principal.tenant); err != nil {
+		return Version{}, err
+	}
+	if _, err := guardBucketWriter(ctx, tx, bucketID, requestWriteEpoch(ctx), false); err != nil {
 		return Version{}, err
 	}
 	head, err := findOrCreateHead(ctx, tx, principal.tenant, bucketID, key)
@@ -181,7 +184,7 @@ func (s *Store) ListObjects(ctx context.Context, principal Principal, bucket, pr
 		}
 	}
 	args := []any{principal.tenant, bucketID, []byte(prefix)}
-	filter := ` WHERE h.tenant_id = ? AND h.bucket_id = ? AND h.object_key >= ?`
+	filter := ` WHERE h.tenant_id = ? AND h.bucket_id = ? AND h.object_key >= ? AND v.quarantined_at IS NULL`
 	if upper := prefixCeiling(prefix); upper != nil {
 		filter += ` AND h.object_key < ?`
 		args = append(args, upper)
@@ -193,7 +196,7 @@ func (s *Store) ListObjects(ctx context.Context, principal Principal, bucket, pr
 		order = ` ORDER BY h.object_key, v.bucket_sequence DESC LIMIT ?`
 	} else {
 		filter += ` AND h.object_key > ? AND v.kind = 'object' AND v.bucket_sequence =
-			(SELECT prior.bucket_sequence FROM object_versions prior WHERE prior.head_id = h.id AND prior.bucket_sequence <= ?
+			(SELECT prior.bucket_sequence FROM object_versions prior WHERE prior.head_id = h.id AND prior.bucket_sequence <= ? AND prior.quarantined_at IS NULL
 			ORDER BY prior.bucket_sequence DESC LIMIT 1)`
 		args = append(args, []byte(boundary.After), boundary.Watermark)
 		order = ` ORDER BY h.object_key LIMIT ?`

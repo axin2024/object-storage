@@ -10,6 +10,15 @@ import (
 
 const MinimumCollectionGrace = time.Hour
 
+const prunableVersion = `v.pruned_at IS NULL AND v.prune_after <= UTC_TIMESTAMP(6) AND v.quarantined_at IS NULL
+	AND NOT EXISTS(SELECT 1 FROM object_heads h WHERE h.id = v.head_id AND h.current_version_id = v.id)
+	AND NOT EXISTS(SELECT 1 FROM archive_protections a WHERE a.version_id = v.id
+		AND (a.frozen_at IS NOT NULL OR a.retain_until > UTC_TIMESTAMP(6)))
+	AND NOT EXISTS(SELECT 1 FROM storage_replication_rules r WHERE r.bucket_id=v.bucket_id
+		AND (r.role<>'primary' OR v.bucket_sequence > r.acknowledged_seq))
+	AND NOT EXISTS(SELECT 1 FROM storage_recovery_entries e JOIN storage_recovery_points p ON p.id=e.point_id
+		WHERE e.version_id=v.id AND p.expires_at > UTC_TIMESTAMP(6))`
+
 func (s *Store) PruneVersion(ctx context.Context) (bool, error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
@@ -17,11 +26,8 @@ func (s *Store) PruneVersion(ctx context.Context) (bool, error) {
 	}
 	defer tx.Rollback()
 	var version, tenant uint64
-	var size int64
-	err = tx.QueryRowContext(ctx, `SELECT v.id, v.tenant_id, v.bytes FROM object_versions v
-		WHERE v.pruned_at IS NULL AND v.prune_after <= UTC_TIMESTAMP(6)
-		AND NOT EXISTS(SELECT 1 FROM object_heads h WHERE h.id = v.head_id AND h.current_version_id = v.id)
-		ORDER BY v.prune_after, v.id LIMIT 1 FOR UPDATE SKIP LOCKED`).Scan(&version, &tenant, &size)
+	err = tx.QueryRowContext(ctx, `SELECT v.id,v.tenant_id FROM object_versions v WHERE `+prunableVersion+
+		` ORDER BY v.prune_after,v.id LIMIT 1`).Scan(&version, &tenant)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -30,6 +36,14 @@ func (s *Store) PruneVersion(ctx context.Context) (bool, error) {
 	}
 	if err := lockTenant(ctx, tx, tenant); err != nil {
 		return false, err
+	}
+	var size int64
+	err = tx.QueryRowContext(ctx, `SELECT v.bytes FROM object_versions v WHERE v.id=? AND `+prunableVersion+` FOR UPDATE OF v`, version).Scan(&size)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("confirm version still eligible for pruning: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE blocks b JOIN manifest_parts p ON p.block_id = b.id
 		SET b.last_reference_at = UTC_TIMESTAMP(6) WHERE p.version_id = ?`, version); err != nil {

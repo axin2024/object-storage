@@ -63,6 +63,12 @@ func (s *Store) StagePart(ctx context.Context, principal Principal, key string, 
 	if err := upload.ensureOpen(); err != nil {
 		return PartStage{}, err
 	}
+	if err := lockTenant(ctx, tx, upload.tenantID); err != nil {
+		return PartStage{}, err
+	}
+	if _, err := guardBucketWriter(ctx, tx, upload.BucketID, upload.WriteEpoch, true); err != nil {
+		return PartStage{}, err
+	}
 	current, err := loadCurrentPart(ctx, tx, upload.id, number)
 	if err != nil {
 		return PartStage{}, err
@@ -101,9 +107,6 @@ func (s *Store) StagePart(ctx context.Context, principal Principal, key string, 
 	} else if delta > upload.ReservedBytes-upload.UploadedBytes-upload.stagedDelta {
 		return PartStage{}, ErrQuota
 	}
-	if err := lockTenant(ctx, tx, upload.tenantID); err != nil {
-		return PartStage{}, err
-	}
 	stage.Block, err = ensureBlock(ctx, tx, upload.tenantID, digest, size)
 	if err != nil {
 		return PartStage{}, err
@@ -139,6 +142,12 @@ func (s *Store) ConfirmPart(ctx context.Context, principal Principal, stage Part
 	if err := upload.ensureOpen(); err != nil {
 		return Part{}, err
 	}
+	if err := lockTenant(ctx, tx, upload.tenantID); err != nil {
+		return Part{}, err
+	}
+	if _, err := guardBucketWriter(ctx, tx, upload.BucketID, upload.WriteEpoch, true); err != nil {
+		return Part{}, err
+	}
 	current, err := loadCurrentPart(ctx, tx, upload.id, stage.number)
 	if err != nil {
 		return Part{}, err
@@ -158,9 +167,6 @@ func (s *Store) ConfirmPart(ctx context.Context, principal Principal, stage Part
 	}
 	if blockID != stage.Block.ID || expectedRevision != current.Revision {
 		return Part{}, ErrPartConflict
-	}
-	if err := lockTenant(ctx, tx, upload.tenantID); err != nil {
-		return Part{}, err
 	}
 	var size int64
 	var checksum string

@@ -30,6 +30,7 @@ type Upload struct {
 	WriteQuorum   uint8      `json:"write_quorum"`
 	Expired       bool       `json:"expired"`
 	VersionID     *uint64    `json:"completed_version_id,omitempty"`
+	WriteEpoch    uint64     `json:"write_epoch,omitempty"`
 
 	id, tenantID uint64
 	stagedDelta  int64
@@ -37,7 +38,7 @@ type Upload struct {
 
 const uploadFields = `id, tenant_id, LOWER(HEX(upload_key)), bucket_id, object_key, state,
 	planned_bytes, reserved_bytes, active_bytes, expires_at, finished_at, replica_count, write_quorum,
-	(expires_at <= UTC_TIMESTAMP(6) AND state IN ('open', 'expired')), staged_delta, completed_version_id`
+	(expires_at <= UTC_TIMESTAMP(6) AND state IN ('open', 'expired')), staged_delta, completed_version_id, write_epoch`
 
 func (s *Store) BeginUpload(ctx context.Context, principal Principal, bucket, objectKey string, plannedBytes *int64) (Upload, error) {
 	if !bucketName.MatchString(bucket) || !validObjectKey(objectKey) ||
@@ -59,6 +60,13 @@ func (s *Store) BeginUpload(ctx context.Context, principal Principal, bucket, ob
 	if err := authorizeWrite(ctx, tx, principal, id, Write); err != nil {
 		return Upload{}, err
 	}
+	if err := lockTenant(ctx, tx, principal.tenant); err != nil {
+		return Upload{}, err
+	}
+	epoch, err := guardBucketWriter(ctx, tx, id, requestWriteEpoch(ctx), false)
+	if err != nil {
+		return Upload{}, err
+	}
 	var reservation int64
 	if plannedBytes != nil {
 		reservation = *plannedBytes
@@ -69,9 +77,9 @@ func (s *Store) BeginUpload(ctx context.Context, principal Principal, bucket, ob
 	var key [16]byte
 	rand.Read(key[:])
 	result, err := tx.ExecContext(ctx, `INSERT INTO uploads (upload_key, tenant_id, bucket_id, object_key,
-		planned_bytes, reserved_bytes, replica_count, write_quorum, expires_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, TIMESTAMPADD(SECOND, ?, UTC_TIMESTAMP(6)))`,
-		key[:], principal.tenant, id, objectKey, plannedBytes, reservation, p.Replicas, p.WriteQuorum, p.UploadTTL)
+		planned_bytes, reserved_bytes, replica_count, write_quorum, expires_at, write_epoch)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, TIMESTAMPADD(SECOND, ?, UTC_TIMESTAMP(6)), ?)`,
+		key[:], principal.tenant, id, objectKey, plannedBytes, reservation, p.Replicas, p.WriteQuorum, p.UploadTTL, epoch)
 	if err != nil {
 		return Upload{}, fmt.Errorf("open upload session: %w", err)
 	}
@@ -227,7 +235,8 @@ func lockUpload(ctx context.Context, tx *sql.Tx, principal Principal, key string
 func scanUpload(row interface{ Scan(...any) error }) (Upload, error) {
 	var u Upload
 	err := row.Scan(&u.id, &u.tenantID, &u.Key, &u.BucketID, &u.ObjectKey, &u.State,
-		&u.PlannedBytes, &u.ReservedBytes, &u.UploadedBytes, &u.ExpiresAt, &u.FinishedAt, &u.Replicas, &u.WriteQuorum, &u.Expired, &u.stagedDelta, &u.VersionID)
+		&u.PlannedBytes, &u.ReservedBytes, &u.UploadedBytes, &u.ExpiresAt, &u.FinishedAt, &u.Replicas, &u.WriteQuorum, &u.Expired,
+		&u.stagedDelta, &u.VersionID, &u.WriteEpoch)
 	if err != nil {
 		return Upload{}, lookupError("read upload", err)
 	}

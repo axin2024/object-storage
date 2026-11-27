@@ -7,6 +7,7 @@
   <title>Object Storage · 对象存储工作台</title>
   <link rel="stylesheet" href="/workbench.css">
   <script src="/workbench.js" defer></script>
+  <script src="/disaster.js" defer></script>
 </head>
 <body>
   <header class="topbar">
@@ -44,6 +45,8 @@
           <button type="button" data-view="objects" aria-current="page">对象与版本</button>
           <button type="button" data-view="uploads">上传会话</button>
           <button type="button" data-view="usage">容量与审计</button>
+          <button type="button" data-view="archive">版本归档</button>
+          <button type="button" data-view="disaster">跨站容灾</button>
         </nav>
       </aside>
       <section class="content">
@@ -129,6 +132,134 @@
             </table>
           </div>
           <button id="more-audit" class="secondary more" type="button" hidden>更早的记录</button>
+        </section>
+        <section id="archive" class="view" hidden>
+          <form id="archive-lookup" class="toolbar">
+            <label>对象版本编号 <input id="archive-version" inputmode="numeric" pattern="[1-9][0-9]*" required></label>
+            <button type="submit" class="secondary">查询归档保护</button>
+          </form>
+          <div id="archive-details" hidden>
+            <dl id="archive-status"></dl>
+            <form id="archive-protect" class="panel" hidden>
+              <h2>设置归档保护</h2>
+              <label>保留至（本地时间） <input id="archive-until" type="datetime-local"></label>
+              <label>冻结原因 <input id="archive-reason" maxlength="240"></label>
+              <button type="submit">保存保护</button>
+            </form>
+            <form id="archive-release" class="panel" hidden>
+              <h2>申请解除冻结</h2>
+              <label>解除依据 <input id="archive-release-reason" maxlength="240" required></label>
+              <button type="submit" class="secondary">提交复核</button>
+            </form>
+            <h2>解除冻结记录</h2>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th scope="col">回执</th><th scope="col">请求人</th><th scope="col">依据</th><th scope="col">复核</th></tr></thead>
+                <tbody id="archive-receipts"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+        <section id="disaster" class="view" hidden>
+          <div class="panel">
+            <h2>站点与复制</h2>
+            <dl id="dr-status"></dl>
+            <form id="dr-retry" class="toolbar" hidden>
+              <label>待复制序号 <input id="dr-retry-seq" type="number" min="1" required></label>
+              <button class="secondary" type="submit">重试该版本</button>
+            </form>
+          </div>
+          <details id="dr-pairing" class="dr-group" hidden>
+            <summary>配对站点</summary>
+            <div class="upload-grid">
+              <form id="dr-offer" class="panel">
+                <h2>签发配对凭据</h2>
+                <label>本站角色 <select id="dr-role"><option value="primary">主站</option><option value="standby">备站</option></select></label>
+                <label>对端站点标识 <input id="dr-peer-site" required maxlength="63"></label>
+                <label>对端地域 <input id="dr-peer-region" required maxlength="63"></label>
+                <label>对端租户 <input id="dr-peer-tenant" required maxlength="63"></label>
+                <label>对端存储桶 <input id="dr-peer-bucket" required maxlength="63"></label>
+                <label>对端签名公钥 <input id="dr-peer-key" required maxlength="43" spellcheck="false"></label>
+                <button type="submit">签发十分钟凭据</button>
+              </form>
+              <form id="dr-confirm" class="panel">
+                <h2>确认对端</h2>
+                <label>对端签发的凭据 <textarea id="dr-peer-ticket" required maxlength="8192" rows="5" spellcheck="false"></textarea></label>
+                <button type="submit" class="secondary">确认配对</button>
+              </form>
+            </div>
+          </details>
+          <div id="dr-catalog" class="dr-group" hidden>
+            <h2>恢复点目录</h2>
+            <form id="dr-create-point" class="toolbar" hidden>
+              <label>确认水位 <input id="dr-create-checkpoint" type="number" min="0" placeholder="当前水位"></label>
+              <label>对象前缀 <input id="dr-create-prefix" maxlength="1024" placeholder="全部版本"></label>
+              <button type="submit">生成恢复点</button>
+            </form>
+            <form id="dr-open-point" class="toolbar">
+              <label>恢复点 <select id="dr-point" required></select></label>
+              <button type="submit" class="secondary">打开清单</button>
+            </form>
+            <div id="dr-manifest" class="panel" hidden>
+              <dl id="dr-point-status"></dl>
+              <form id="dr-prefix-form" class="toolbar">
+                <label>试恢复前缀 <input id="dr-prefix" maxlength="1024"></label>
+                <button class="secondary" type="submit">筛选目录</button>
+              </form>
+              <div class="table-wrap">
+                <table>
+                  <thead><tr><th scope="col">序号</th><th scope="col">对象键</th><th scope="col">大小</th><th scope="col">核验结果</th></tr></thead>
+                  <tbody id="dr-entries"></tbody>
+                </table>
+              </div>
+              <div class="buttons">
+                <button id="dr-more" type="button" class="secondary" hidden>下一页</button>
+                <button id="dr-verify" type="button" hidden>核验下一批</button>
+                <button id="dr-restore" type="button" class="secondary" hidden>下载此页试恢复包</button>
+                <button id="dr-attest" type="button" class="secondary" hidden>导出对账凭据</button>
+              </div>
+              <form id="dr-compare" class="toolbar" hidden>
+                <label>对端对账凭据 <input id="dr-peer-attestation" required maxlength="8192" spellcheck="false"></label>
+                <button type="submit" class="secondary">比对两站</button>
+              </form>
+              <p id="dr-comparison" class="notice" role="status" hidden></p>
+            </div>
+          </div>
+          <div id="dr-switch" class="dr-group" hidden>
+            <h2>隔离与切换</h2>
+            <form id="dr-fence" class="panel" hidden>
+              <label>隔离依据 <input id="dr-fence-reason" required maxlength="512"></label>
+              <label class="check"><input id="dr-fence-check" type="checkbox" required>确认停止本站写入</label>
+              <button type="submit" class="danger">隔离本站并签发凭据</button>
+            </form>
+            <form id="dr-preview" class="panel" hidden>
+              <label>已知源站末序号 <input id="dr-known-high" type="number" min="0"></label>
+              <label>主站隔离凭据 <textarea id="dr-isolation" rows="4" maxlength="8192" spellcheck="false"></textarea></label>
+              <button type="submit" class="secondary">预览所选恢复点的切换</button>
+              <dl id="dr-preview-result" hidden></dl>
+            </form>
+            <form id="dr-promote" class="panel" hidden>
+              <label class="check"><input id="dr-gap-check" type="checkbox" required>确认所示缺口并在本站开启写入</label>
+              <button type="submit" class="danger">提升为主站</button>
+            </form>
+            <form id="dr-rejoin" class="panel" hidden>
+              <label>对端提升凭据 <textarea id="dr-promotion" required rows="5" maxlength="8192" spellcheck="false"></textarea></label>
+              <button type="submit">以备站身份重新接入</button>
+            </form>
+          </div>
+          <div id="dr-ticket-panel" class="panel dr-group" hidden>
+            <label for="dr-ticket" id="dr-ticket-label"></label>
+            <textarea id="dr-ticket" rows="5" readonly spellcheck="false"></textarea>
+          </div>
+          <div id="dr-exercises" class="dr-group" hidden>
+            <h2>演练报告</h2>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th scope="col">回执</th><th scope="col">操作</th><th scope="col">写站与代际</th><th scope="col">水位</th><th scope="col">待核区间</th><th scope="col">恢复耗时</th><th scope="col">时间</th></tr></thead>
+                <tbody id="dr-reports"></tbody>
+              </table>
+            </div>
+          </div>
         </section>
         <p id="message" class="notice" role="status" hidden></p>
       </section>

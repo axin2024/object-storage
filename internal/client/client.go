@@ -47,6 +47,7 @@ type UploadOptions struct {
 	Session         string
 	ExpectedVersion *uint64
 	PartSize        int64
+	WriteEpoch      uint64
 	OnSession       func(string)
 }
 
@@ -66,7 +67,11 @@ func (c *Client) Upload(ctx context.Context, bucket, key string, file io.ReaderA
 	if session == "" {
 		path := bucketPath(bucket) + "/uploads"
 		input := map[string]any{"object_key": key, "planned_bytes": size}
-		if err := c.json(ctx, http.MethodPost, path, input, &upload); err != nil {
+		headers := http.Header{}
+		if options.WriteEpoch != 0 {
+			headers.Set("X-Write-Epoch", strconv.FormatUint(options.WriteEpoch, 10))
+		}
+		if err := c.jsonHeaders(ctx, http.MethodPost, path, input, &upload, headers); err != nil {
 			return metadata.Version{}, err
 		}
 		session = upload.Key
@@ -219,6 +224,10 @@ func Digest(source io.Reader) (string, error) {
 }
 
 func (c *Client) json(ctx context.Context, method, path string, input, output any) error {
+	return c.jsonHeaders(ctx, method, path, input, output, http.Header{})
+}
+
+func (c *Client) jsonHeaders(ctx context.Context, method, path string, input, output any, headers http.Header) error {
 	var body []byte
 	if input != nil {
 		encoded, err := json.Marshal(input)
@@ -227,7 +236,8 @@ func (c *Client) json(ctx context.Context, method, path string, input, output an
 		}
 		body = encoded
 	}
-	response, err := c.send(ctx, method, path, int64(len(body)), bytes.NewReader(body), http.Header{"Content-Type": {"application/json"}})
+	headers.Set("Content-Type", "application/json")
+	response, err := c.send(ctx, method, path, int64(len(body)), bytes.NewReader(body), headers)
 	if err != nil {
 		return err
 	}

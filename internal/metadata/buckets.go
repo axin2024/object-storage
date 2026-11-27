@@ -20,13 +20,14 @@ func (p BucketPolicy) valid() bool {
 }
 
 type Bucket struct {
-	ID        uint64       `json:"id"`
-	TenantID  uint64       `json:"tenant_id"`
-	Name      string       `json:"name"`
-	Writable  bool         `json:"can_write"`
-	Managed   bool         `json:"can_admin"`
-	CreatedAt time.Time    `json:"created_at"`
-	Policy    BucketPolicy `json:"policy"`
+	ID         uint64       `json:"id"`
+	TenantID   uint64       `json:"tenant_id"`
+	Name       string       `json:"name"`
+	Writable   bool         `json:"can_write"`
+	Managed    bool         `json:"can_admin"`
+	WriteEpoch uint64       `json:"write_epoch,omitempty"`
+	CreatedAt  time.Time    `json:"created_at"`
+	Policy     BucketPolicy `json:"policy"`
 }
 
 func (s *Store) CreateBucket(ctx context.Context, principal Principal, name string, policy BucketPolicy) (Bucket, error) {
@@ -71,8 +72,9 @@ func (s *Store) ListBuckets(ctx context.Context, principal Principal, after stri
 		return nil, ErrInvalid
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT b.id, b.tenant_id, b.name, b.created_at, b.replica_count,
-		b.write_quorum, b.upload_ttl_seconds, b.version_retention_seconds
+		b.write_quorum, b.upload_ttl_seconds, b.version_retention_seconds, COALESCE(r.write_epoch,0), COALESCE(r.role,'primary')
 		FROM buckets b JOIN credentials c ON c.tenant_id = b.tenant_id AND (c.bucket_id IS NULL OR c.bucket_id = b.id)
+		LEFT JOIN storage_replication_rules r ON r.bucket_id=b.id
 		WHERE b.tenant_id = ? AND c.id = ? AND c.revoked_at IS NULL AND c.expires_at > UTC_TIMESTAMP(6)
 		AND b.name > ? ORDER BY b.name LIMIT ?`, principal.tenant, principal.credential, after, limit)
 	if err != nil {
@@ -82,11 +84,12 @@ func (s *Store) ListBuckets(ctx context.Context, principal Principal, after stri
 	items := make([]Bucket, 0)
 	for rows.Next() {
 		var b Bucket
+		var role string
 		if err := rows.Scan(&b.ID, &b.TenantID, &b.Name, &b.CreatedAt, &b.Policy.Replicas, &b.Policy.WriteQuorum,
-			&b.Policy.UploadTTL, &b.Policy.VersionRetention); err != nil {
+			&b.Policy.UploadTTL, &b.Policy.VersionRetention, &b.WriteEpoch, &role); err != nil {
 			return nil, fmt.Errorf("decode bucket: %w", err)
 		}
-		b.Writable = principal.CanWrite(b.ID)
+		b.Writable = role == "primary" && principal.CanWrite(b.ID)
 		b.Managed = principal.CanAdmin(b.ID)
 		items = append(items, b)
 	}

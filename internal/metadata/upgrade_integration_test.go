@@ -71,6 +71,13 @@ func TestMySQLUpgradePreservesBucketUploadAndVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	advance(1, 3)
+	advance(2, 5)
+	for range 2 {
+		version, err := Migrate(dsn)
+		if err != nil || version != SchemaVersion {
+			t.Fatalf("upgrade or no-op replay = %d, %v", version, err)
+		}
+	}
 	upload, err := store.GetUpload(ctx, actor, uploadKey)
 	if err != nil || upload.ReservedBytes != size || upload.VersionID != nil || upload.ObjectKey != "samples/old.txt" {
 		t.Fatalf("old open upload = %+v, %v", upload, err)
@@ -103,13 +110,6 @@ func TestMySQLUpgradePreservesBucketUploadAndVersion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	advance(1, 4)
-	for range 2 {
-		version, err := Migrate(dsn)
-		if err != nil || version != SchemaVersion {
-			t.Fatalf("upgrade or no-op replay = %d, %v", version, err)
-		}
-	}
 	object, err := store.Object(ctx, actor, "upgrade-files", upload.ObjectKey, published.ID, true)
 	if err != nil || object.ID != published.ID || object.Bytes != size || object.SHA256 == nil ||
 		*object.SHA256 != request.Parts[0].SHA256 || len(object.Blocks) != 1 || object.Blocks[0].ID != stage.Block.ID {
@@ -123,7 +123,7 @@ func TestMySQLUpgradePreservesBucketUploadAndVersion(t *testing.T) {
 	if err != nil || !ok || claim.ID != stage.Block.ID || claim.Target != 1 {
 		t.Fatalf("upgraded maintenance claim = %+v, %t, %v", claim, ok, err)
 	}
-	t.Logf("schema 2 → 3 → 4 → %d retained an open upload, published version %d, completion receipt and block %d", SchemaVersion, published.ID, stage.Block.ID)
+	t.Logf("schema 2 → 3 → 5 → %d retained the original open upload and its reservation through publication; version %d, block %d", SchemaVersion, published.ID, stage.Block.ID)
 	const batchKey = "upgraded-object"
 	prepared, err := store.PrepareDeleteBatch(ctx, actor, "upgrade-files", batchKey, []DeleteBatchItem{
 		{Key: upload.ObjectKey, ExpectedVersion: published.ID}, {Key: "absent.txt", ExpectedVersion: published.ID},

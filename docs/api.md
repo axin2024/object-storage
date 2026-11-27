@@ -1,6 +1,6 @@
 # 原生 HTTP API
 
-除健康检查和工作台静态页面外，调用需携带 `Authorization: Bearer <token>`。租户与凭据关联，桶级令牌的可见范围限于对应存储桶。错误正文包含稳定的 `code`。
+管理和数据客户端调用携带 `Authorization: Bearer <token>`。租户与凭据关联，桶级令牌的可见范围限于对应存储桶。健康检查和工作台静态页面公开，站间传输使用配对签名。错误正文包含稳定的 `code`。
 
 | 方法与路径 | 操作 |
 | --- | --- |
@@ -62,3 +62,39 @@
 ## 版本报告
 
 按 `key` 与可选 `version_id` 下载 `object-report.json`。报告包含生成时间、执行凭据、逻辑大小、版本摘要、每片最近完成的巡检、各节点副本状态和保留字节。物理账按版本内的不同分片块统计，同一块出现在多个片号时只计一次。跨版本共享块会出现在各自的报告中，租户总量以 `/v1/usage` 为准。工作台可从对象详情下载同一份报告。
+
+## 归档、复制与切换
+
+下表中各桶相对路径以 `/v1/buckets/{bucket}` 为前缀。
+
+| 方法与路径 | 操作 |
+| --- | --- |
+| `GET /v1/site` | 读取本站标识、区域与签名公钥 |
+| `GET /versions/{version}/archive` | 读取当前保留期限、冻结状态和修订 |
+| `PUT /versions/{version}/archive` | 传入 `expected_revision`，可设置或延长 `retain_until`，用 `freeze_reason` 冻结版本 |
+| `GET /versions/{version}/archive/releases` | 列出解除冻结回执 |
+| `POST /versions/{version}/archive/releases` | 传入 `expected_revision` 和 `reason`，申请解除冻结 |
+| `POST /versions/{version}/archive/releases/{release}/approve` | 用另一枚管理员凭据审批申请 |
+| `GET /replication` | 读取本站角色、对端标识及规则修订 |
+| `GET /replication/progress` | 读取处理水位、最后无缺口水位、缺片和待复制情况 |
+| `POST /replication/offer` | 用 `role`、`hash` 和 `peer` 信息签发邀请 |
+| `POST /replication/confirm` | 用 `peer_ticket` 和 `expected_revision` 确认对端 |
+| `POST /replication/retry` | 按 `source_seq` 重试配置对端的最早未确认版本 |
+| `GET /recovery-points` | 按 `before` 和 `limit` 列出恢复点 |
+| `POST /recovery-points` | 按 `checkpoint_seq` 和可选 `prefix` 创建待核验恢复点，返回 202 |
+| `GET /recovery-points/{point}` | 用 `prefix`、`after` 和 `limit` 分页读取条目 |
+| `POST /recovery-points/{point}/verify` | 传入上次返回的 `verified_seq` 和批次 `limit` 续验 |
+| `GET /recovery-points/{point}/attestation` | 获取签名清单凭据 |
+| `POST /recovery-points/{point}/compare` | 传入 `peer_attestation` 比较对端清单 |
+| `GET /recovery-points/{point}/restore.zip` | 按 `prefix` 和 `after` 下载最多 50 个版本的隔离包，下一页使用包内 `manifest.json` 的游标 |
+| `GET /replication/exercises` | 按 `before` 和 `limit` 列出切换记录 |
+| `POST /replication/fence` | 传入 `expected_epoch` 和 `reason`，隔离本站写端并签发凭据 |
+| `POST /recovery-points/{point}/preview` | 用 `known_source_high_water` 和可选 `isolation_receipt` 预览缺口 |
+| `POST /recovery-points/{point}/promote` | 用 `expected_epoch`、`isolation_receipt` 和 `accepted_gap` 提升备站 |
+| `POST /replication/rejoin` | 用 `expected_epoch` 和 `promotion_receipt` 将已隔离站转为备站 |
+
+归档解除的申请和审批、切换的隔离、提升和重新接入使用 `Idempotency-Key`。同一个键绑定同一操作和内容。切换输入有误返回 422 `FAILOVER_INPUT` 和 `field`，站点角色、写入代际或恢复水位变化返回 409 `FAILOVER_STATE_CHANGED`，正文附当前规则。指定缺口时，`accepted_gap` 是包含起点和终点的两个序号。无缺口时传空数组。
+
+已配对桶的写端使用当前 `X-Write-Epoch`。代际错误、备站或隔离站提交返回 409 `WRITE_EPOCH_CONFLICT`。`processed_seq` 表示已处理的序号上界，`gap_free_seq` 表示从起始序号连续核实的上界，`retired_gaps` 单列已确认的历史区间。
+
+站间进程向 `/v1/replication/{pair}/checkpoint` 查询确认水位，以 `POST /v1/replication/{pair}/versions/{sequence}` 提交清单、`PUT .../parts/{part}` 发送缺片、`POST .../commit` 登记目标版本。请求使用 `X-Replication-Signature`。分片请求包含 `Content-Length` 和 `X-Content-SHA256`。发送方核实对端签回凭据后保存确认水位。 [运行步骤](disaster-recovery.md)

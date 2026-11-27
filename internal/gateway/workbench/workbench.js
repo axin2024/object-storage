@@ -5,13 +5,16 @@ const query = (values) => new URLSearchParams(Object.entries(values).filter(([, 
 const stamp = (value) => value ? new Date(value).toLocaleString('zh-CN', {hour12: false}) : '—';
 const MiB = 1024 * 1024;
 const labels = {
-  objects: '对象与版本', uploads: '上传会话', usage: '容量与审计',
+  objects: '对象与版本', uploads: '上传会话', usage: '容量与审计', archive: '版本归档', disaster: '跨站容灾',
   open: '可续传', expired: '已过期', aborted: '已中止', published: '已发布',
   healthy: '通过', degraded: '副本不足', unrecoverable: '无可用副本',
   object_published: '发布对象', object_deleted: '添加删除标记', version_pruned: '清理历史版本',
   block_collected: '回收数据块', upload_opened: '开始上传', upload_aborted: '中止上传',
   upload_expired: '会话到期', bucket_created: '创建存储桶', credential_issued: '签发凭据',
   credential_revoked: '撤销凭据', quota_updated: '更新租户容量',
+  archive_protected: '设置归档保护', archive_release_requested: '申请解除冻结', archive_release_approved: '复核解除冻结',
+  recovery_point_created: '生成恢复点', recovery_point_verified: '核验恢复点',
+  failover_fence: '隔离写端', failover_promote: '提升主站', failover_rejoin: '备站重新接入',
 };
 const problems = {
   UNAUTHORIZED: '访问令牌无效或已过期', FORBIDDEN: '当前令牌没有此操作的权限', NOT_FOUND: '资源不存在或不在授权范围内',
@@ -19,12 +22,21 @@ const problems = {
   MANIFEST_CONFLICT: '提交清单与已确认分片不一致', VERSION_CONDITION_FAILED: '对象版本已经变化，请刷新后重试',
   PART_CONFLICT: '相同片号已有不同内容', UPLOAD_EXPIRED: '上传会话已过期', QUOTA_EXCEEDED: '可预留容量不足',
   OBJECT_VERSION_PRUNED: '版本已超过保留期限', OBJECT_DATA_UNAVAILABLE: '当前没有可校验的副本',
+  ARCHIVE_UNAVAILABLE: '该版本的内容已被回收', CONFLICT: '记录已变更或请求冲突，请刷新后核对',
+  WRITE_EPOCH_CONFLICT: '当前站点或写入代际发生变化，请核对主站后重新提交',
+  SITE_NOT_CONFIGURED: '请在启动环境中初始化站点身份',
+  PAIR_OFFER_INVALID: '对端凭据与当前配对信息不符或已过期',
+  REPLICATION_SEQUENCE_CONFLICT: '指定序号不是当前可重试的版本',
+  REPLICATION_SENDER_UNAVAILABLE: '网关尚未配置对端地址，可使用 replicate 命令重试',
+  FAILOVER_STATE_CHANGED: '写端、确认水位或凭据已有变化，请刷新并再次预览',
+  FAILOVER_INPUT: '切换请求字段无效',
+  RECOVERY_UNAVAILABLE: '所选恢复点未核验、已到期或无法恢复该版本',
 };
 const state = {
   token: '', bucket: '', buckets: new Map(), view: 'objects', revision: 0,
   objectCursor: '', uploadBefore: 0, auditBefore: 0, selected: new Map(),
   upload: null, transfer: null, detail: null,
-  bulkBusy: false, batchBefore: 0, batchDraft: null, batchKey: '',
+  bulkBusy: false, batchBefore: 0, batchDraft: null, batchKey: '', archive: null,
 };
 
 function element(name, content, className) {
@@ -52,13 +64,15 @@ function listen(id, event, handler, notice = 'message') {
 }
 
 async function request(path, {method = 'GET', json, body, headers = {}, signal} = {}) {
+  const epoch = state.buckets.get(state.bucket)?.write_epoch;
   const response = await fetch(path, {
-    method, headers: {...headers, ...(json === undefined ? {} : {'Content-Type': 'application/json'}), Authorization: 'Bearer ' + state.token},
+    method, headers: {...(epoch && method !== 'GET' ? {'X-Write-Epoch': String(epoch)} : {}), ...headers,
+      ...(json === undefined ? {} : {'Content-Type': 'application/json'}), Authorization: 'Bearer ' + state.token},
     body: json === undefined ? body : JSON.stringify(json), signal, cache: 'no-store', redirect: 'error',
   });
   if (!response.ok) {
     const failure = await response.json().catch(() => ({}));
-    const detail = failure.missing_parts ? '（' + failure.missing_parts.join('、') + '）' : '';
+    const detail = failure.missing_parts ? '（' + failure.missing_parts.join('、') + '）' : failure.field ? '（' + failure.field + '）' : '';
     const error = new Error((problems[failure.code] || failure.code || 'HTTP ' + response.status) + detail);
     error.status = response.status;
     throw error;
@@ -131,7 +145,50 @@ async function chooseView(name) {
 async function loadPage(name, revision, append) {
   if (name === 'usage') return loadUsage(revision, append);
   if (name === 'uploads') return loadUploads(revision, append);
+  if (name === 'archive') return loadArchive(revision);
+  if (name === 'disaster') return loadDisaster(revision);
   return loadObjects(revision, append);
+}
+
+async function loadArchive(revision) {
+  byID('archive-details').hidden = true;
+  state.archive = null;
+  const version = byID('archive-version').value;
+  if (!state.bucket || !/^[1-9][0-9]*$/.test(version)) return;
+  const path = bucketAPI('versions/' + version + '/archive');
+  const lock = await data(path).catch(error => {
+    if (error.status === 404) return null;
+    throw error;
+  });
+  const releases = lock ? await data(path + '/releases?limit=100') : [];
+  if (revision !== state.revision) return;
+  const managed = state.buckets.get(state.bucket)?.can_admin === true;
+  state.archive = {version, path, lock};
+  description(byID('archive-status'), [
+    ['版本编号', version], ['保护编号', lock?.lock_id ?? '—'],
+    ['保留至', stamp(lock?.retain_until)], ['冻结于', stamp(lock?.frozen_at)],
+    ['冻结依据', lock?.freeze_reason ?? '—'],
+  ]);
+  byID('archive-protect').hidden = !managed;
+  byID('archive-release').hidden = !managed || !lock?.frozen_at;
+  byID('archive-reason').disabled = Boolean(lock?.frozen_at);
+  const table = byID('archive-receipts');
+  table.replaceChildren();
+  for (const receipt of releases) {
+    let approval = receipt.approved_by ? `凭据 ${receipt.approved_by} · ${stamp(receipt.approved_at)}` : '待复核';
+    if (managed && lock.frozen_at && !receipt.approved_by && receipt.lock_revision === lock.revision) {
+      approval = action('确认解除', async () => {
+        if (state.archive?.path !== path) return;
+        await data(path + '/releases/' + receipt.release_receipt + '/approve', {
+          method: 'POST', headers: {'Idempotency-Key': 'archive-confirm-' + receipt.release_receipt},
+        });
+        if (state.archive?.path === path) await chooseView('archive');
+      }, 'secondary');
+    }
+    row(table, [receipt.release_receipt, receipt.requested_by, receipt.reason, approval]);
+  }
+  if (!releases.length) empty(table, 4, '暂无解除记录');
+  byID('archive-details').hidden = false;
 }
 
 async function loadObjects(revision, append) {
@@ -448,6 +505,17 @@ async function loadUsage(revision, append) {
   byID('more-audit').hidden = events.length < 25;
 }
 
+async function refreshBuckets() {
+  const current = new Map();
+  for (let after = '';;) {
+    const page = await data('/v1/buckets?' + query({after, limit: 1000}));
+    for (const bucket of page) current.set(bucket.name, bucket);
+    if (page.length < 1000) break;
+    after = page.at(-1).name;
+  }
+  state.buckets = current;
+}
+
 listen('login', 'submit', async (event) => {
   event.preventDefault();
   const button = event.submitter;
@@ -456,12 +524,7 @@ listen('login', 'submit', async (event) => {
   state.token = byID('token').value.trim();
   state.buckets.clear();
   try {
-    for (let after = '';;) {
-      const page = await data('/v1/buckets?' + query({after, limit: 1000}));
-      for (const bucket of page) state.buckets.set(bucket.name, bucket);
-      if (page.length < 1000) break;
-      after = page.at(-1).name;
-    }
+    await refreshBuckets();
   } catch (error) {
     state.token = '';
     throw error;
@@ -485,6 +548,10 @@ listen('logout', 'click', () => {
 });
 listen('bucket', 'change', () => {
   state.bucket = byID('bucket').value;
+  byID('archive-lookup').reset();
+  byID('archive-protect').reset();
+  byID('archive-release').reset();
+  resetDisaster();
   state.selected.clear();
   resetDeleteBatches();
   resetUpload();
@@ -493,7 +560,42 @@ listen('bucket', 'change', () => {
 for (const button of document.querySelectorAll('[data-view]')) {
   button.addEventListener('click', () => chooseView(button.dataset.view).catch((error) => message('message', error.message, true)));
 }
-listen('refresh', 'click', () => chooseView(state.view));
+listen('refresh', 'click', async () => {
+  await refreshBuckets();
+  await chooseView(state.view);
+});
+listen('archive-lookup', 'submit', (event) => {
+  event.preventDefault();
+  return chooseView('archive');
+});
+listen('archive-protect', 'submit', async (event) => {
+  event.preventDefault();
+  const current = state.archive;
+  if (!current) return;
+  const retain = byID('archive-until').value;
+  const reason = byID('archive-reason').disabled ? '' : byID('archive-reason').value.trim();
+  if (!retain && !reason) throw new Error('请填写保留时间或冻结原因');
+  await data(current.path, {
+    method: 'PUT',
+    json: {expected_revision: current.lock?.revision ?? 0, retain_until: retain ? new Date(retain).toISOString() : undefined, freeze_reason: reason},
+  });
+  if (state.archive !== current) return;
+  event.target.reset();
+  await chooseView('archive');
+});
+listen('archive-release', 'submit', async (event) => {
+  event.preventDefault();
+  const current = state.archive;
+  if (!current?.lock) return;
+  await data(current.path + '/releases', {
+    method: 'POST',
+    headers: {'Idempotency-Key': `archive-release-${current.lock.lock_id}-${current.lock.revision}`},
+    json: {expected_revision: current.lock.revision, reason: byID('archive-release-reason').value},
+  });
+  if (state.archive !== current) return;
+  event.target.reset();
+  await chooseView('archive');
+});
 listen('bucket-form', 'submit', async (event) => {
   event.preventDefault();
   if (state.transfer || state.bulkBusy) throw new Error('请等当前操作结束');

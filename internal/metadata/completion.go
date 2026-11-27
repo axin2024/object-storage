@@ -115,6 +115,9 @@ func (s *Store) PublishCompletion(ctx context.Context, principal Principal, plan
 	if err := lockTenant(ctx, tx, upload.tenantID); err != nil {
 		return Version{}, err
 	}
+	if _, err := guardBucketWriter(ctx, tx, upload.BucketID, upload.WriteEpoch, true); err != nil {
+		return Version{}, err
+	}
 	head, err := findOrCreateHead(ctx, tx, upload.tenantID, upload.BucketID, upload.ObjectKey)
 	if err != nil {
 		return Version{}, err

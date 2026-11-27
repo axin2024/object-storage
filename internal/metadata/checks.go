@@ -14,7 +14,8 @@ var ErrMaintenanceLease = errors.New("maintenance lease lost")
 
 const committedReference = `(EXISTS(SELECT 1 FROM manifest_parts p WHERE p.block_id = b.id)
 	OR EXISTS(SELECT 1 FROM upload_parts p WHERE p.block_id = b.id))`
-const anyReference = `(` + committedReference + ` OR EXISTS(SELECT 1 FROM part_stages p WHERE p.block_id = b.id))`
+const anyReference = `(` + committedReference + ` OR EXISTS(SELECT 1 FROM part_stages p WHERE p.block_id = b.id)
+	OR EXISTS(SELECT 1 FROM storage_replication_stage_parts p WHERE p.block_id=b.id))`
 
 const blockFields = `b.id, b.tenant_id, b.digest, b.generation, b.bytes`
 
