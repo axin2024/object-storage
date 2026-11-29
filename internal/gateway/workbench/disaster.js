@@ -1,6 +1,6 @@
 'use strict';
 
-const dr = {rule: null, page: null, pointID: '', after: 0, preview: null, retries: new Map()};
+const dr = {site: null, rule: null, page: null, pointID: '', after: 0, preview: null, retries: new Map()};
 const drRole = {primary: '主站', standby: '备站', isolated: '已隔离'};
 const drState = {waiting: '待配对', copying: '追赶中', caught_up: '已追平', lagging: '复制滞后', standby: '备站可读', isolated: '已隔离'};
 const drCheck = {verified: '已核验', incomplete: '无法完整恢复', pending: '待核验', delete_marker: '删除标记',
@@ -9,6 +9,37 @@ const drEvent = {fence: '隔离写端', promote: '提升主站', rejoin: '备站
 
 function siteLabel(site) {
   return site ? `${site.site_id} · ${site.tenant}/${site.bucket}` : '—';
+}
+
+function pairingIdentity(site) {
+  const bucket = site.tenant && site.bucket ? `${site.tenant}/${site.bucket}` : site.bucket;
+  return [site.site_id, site.region, bucket].filter(Boolean).join(' · ') || '待填写';
+}
+
+function pairingContext(target, local, peer, role, revision) {
+  const peerRole = role === 'primary' ? 'standby' : 'primary';
+  const primary = role === 'primary' ? local : peer;
+  const standby = role === 'primary' ? peer : local;
+  const fields = [
+    ['本站 · ' + drRole[role], pairingIdentity(local)],
+    ['对端 · ' + drRole[peerRole], pairingIdentity(peer)],
+    ['复制方向', primary.site_id && standby.site_id ? `${primary.site_id} → ${standby.site_id}` : '主站 → 备站'],
+  ];
+  if (revision !== undefined) fields.push(['已签发规则修订', revision]);
+  description(byID(target), fields);
+}
+
+function offerPeer() {
+  return {
+    site_id: byID('dr-peer-site').value.trim(), region: byID('dr-peer-region').value.trim(),
+    tenant: byID('dr-peer-tenant').value.trim(), bucket: byID('dr-peer-bucket').value.trim(),
+    public_key: byID('dr-peer-key').value.trim(),
+  };
+}
+
+function updateOfferContext() {
+  if (!dr.site) return;
+  pairingContext('dr-offer-context', {...dr.site, bucket: state.bucket}, offerPeer(), byID('dr-role').value);
 }
 
 function gapLabel(gap) {
@@ -23,7 +54,7 @@ function discardPreview() {
 }
 
 function resetDisaster() {
-  Object.assign(dr, {rule: null, page: null, pointID: '', after: 0, preview: null});
+  Object.assign(dr, {site: null, rule: null, page: null, pointID: '', after: 0, preview: null});
   dr.retries.clear();
   for (const id of ['dr-offer', 'dr-confirm', 'dr-create-point', 'dr-prefix-form', 'dr-compare', 'dr-fence', 'dr-preview', 'dr-rejoin']) byID(id).reset();
   byID('dr-ticket').value = '';
@@ -44,6 +75,7 @@ async function loadDisaster(revision) {
   const [site, progress] = await Promise.all([optionalDR('/v1/site'), optionalDR(bucketAPI('replication/progress'))]);
   if (revision !== state.revision) return;
   const rule = progress?.rule;
+  dr.site = site;
   dr.rule = rule;
   const admin = state.buckets.get(state.bucket)?.can_admin;
   const ready = Boolean(rule?.paired_at);
@@ -64,6 +96,10 @@ async function loadDisaster(revision) {
   byID('dr-pairing').hidden = !site || !admin || ready;
   byID('dr-confirm').hidden = !rule;
   byID('dr-offer').hidden = !admin;
+  if (site && admin && !ready) {
+    updateOfferContext();
+    if (rule) pairingContext('dr-confirm-context', rule.local, rule.peer, rule.role, rule.rule_rev);
+  }
   byID('dr-retry').hidden = !admin || !ready || rule.role !== 'primary' || !progress.next_seq;
   if (progress?.next_seq) byID('dr-retry-seq').value = progress.next_seq;
   byID('dr-catalog').hidden = !ready;
@@ -180,12 +216,11 @@ function submitDR(form, handler) {
   });
 }
 
+listen('dr-offer', 'input', updateOfferContext);
 submitDR('dr-offer', async () => {
-  const offer = await drSubmit(bucketAPI('replication/offer'), {role: byID('dr-role').value, hash: 'sha256', peer: {
-    site_id: byID('dr-peer-site').value.trim(), region: byID('dr-peer-region').value.trim(),
-    tenant: byID('dr-peer-tenant').value.trim(), bucket: byID('dr-peer-bucket').value.trim(),
-    public_key: byID('dr-peer-key').value.trim(),
-  }});
+  const offer = await drSubmit(bucketAPI('replication/offer'), {
+    role: byID('dr-role').value, hash: 'sha256', peer: offerPeer(),
+  });
   drTicket('本站配对凭据 · 有效至 ' + stamp(offer.expires_at), offer.ticket);
   await reloadDR();
 });

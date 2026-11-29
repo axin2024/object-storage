@@ -21,15 +21,15 @@ async function capture(page, name) {
   if (evidence) await page.screenshot({path: join(evidence, `${name}.png`)});
 }
 
-async function authenticate(page, token) {
+async function authenticate(page, token, bucket = process.env.OBJECT_STORAGE_BROWSER_BUCKET) {
   await page.getByLabel('访问令牌').fill(token);
   await page.getByRole('button', {name: '连接工作台'}).click();
-  await page.locator('#bucket').selectOption(process.env.OBJECT_STORAGE_BROWSER_BUCKET);
+  await page.locator('#bucket').selectOption(bucket);
 }
 
-async function connect(page, origin, token) {
+async function connect(page, origin, token, bucket) {
   await page.goto(origin, {timeout: 8000});
-  await authenticate(page, token);
+  await authenticate(page, token, bucket);
 }
 
 async function checkPublicGates(browser, page, origin, token, version) {
@@ -348,6 +348,79 @@ async function checkIntegrity(page, origin, expectedVersion) {
   return {phase: 'integrity', version: Number(expectedVersion), part: Number(part), state, check, mismatch, expected, observed, widths};
 }
 
+async function checkPairing(browser, primaryOrigin, errors) {
+  const standbyOrigin = process.env.OBJECT_STORAGE_BROWSER_PEER_ORIGIN;
+  assert.match(standbyOrigin, /^http:\/\/127\.0\.0\.1:\d+$/);
+  const [primary, standby] = JSON.parse(process.env.OBJECT_STORAGE_BROWSER_PAIRING_SITES);
+  const direction = `${primary.site_id} → ${standby.site_id}`;
+  const scopedName = site => `${site.site_id} · ${site.region} · ${site.tenant}/${site.bucket}`;
+  const evidence = process.env.OBJECT_STORAGE_BROWSER_EVIDENCE;
+
+  async function issue(origin, token, local, peer, role, width) {
+    const page = await browser.newPage({viewport: {width, height: 900}});
+    page.setDefaultTimeout(8000);
+    page.on('pageerror', error => errors.push(error.message));
+    await connect(page, origin, token, local.bucket);
+    await page.getByRole('button', {name: '跨站容灾'}).click();
+    await useKey(page, page.locator('#dr-pairing summary'));
+    const offer = page.locator('#dr-offer');
+    await offer.locator('#dr-role').selectOption(role);
+    for (const [field, value] of Object.entries({site: peer.site_id, region: peer.region,
+      tenant: peer.tenant, bucket: peer.bucket, key: peer.public_key})) {
+      await offer.locator('#dr-peer-' + field).fill(value);
+    }
+    const draft = page.locator('#dr-offer-context');
+    await draft.getByText(`${local.site_id} · ${local.region} · ${local.bucket}`, {exact: true}).waitFor();
+    await draft.getByText(scopedName(peer), {exact: true}).waitFor();
+    await draft.getByText(direction, {exact: true}).waitFor();
+    if (evidence) await offer.screenshot({path: join(evidence, `pairing-offer-${width}.png`)});
+    const issued = page.waitForResponse(response => response.url().endsWith('/replication/offer'));
+    await useKey(page, offer.getByRole('button', {name: '签发十分钟凭据'}));
+    const response = await issued;
+    assert.equal(response.status(), 200);
+    const {rule, ticket, expires_at} = await response.json();
+    assert.equal(rule.role, role);
+    assert.equal(rule.rule_rev, 1);
+    assert.ok(Date.parse(expires_at) > Date.now());
+    const signed = page.locator('#dr-confirm-context');
+    await signed.getByText(scopedName(local), {exact: true}).waitFor();
+    await signed.getByText(scopedName(peer), {exact: true}).waitFor();
+    await signed.getByText(direction, {exact: true}).waitFor();
+    await signed.getByText('1', {exact: true}).waitFor();
+    assert.equal(await page.locator('#dr-ticket').inputValue(), ticket);
+    if (evidence) await signed.screenshot({path: join(evidence, `pairing-confirm-${width}.png`)});
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    return {page, ticket};
+  }
+
+  async function confirm(page, ticket) {
+    await page.locator('#dr-peer-ticket').fill(ticket);
+    const response = page.waitForResponse(result => result.url().endsWith('/replication/confirm'));
+    await useKey(page, page.getByRole('button', {name: '确认配对'}));
+    return response;
+  }
+
+  const a = await issue(primaryOrigin, process.env.OBJECT_STORAGE_DR_BROWSER_TOKEN, primary, standby, 'primary', 1440);
+  const b = await issue(standbyOrigin, process.env.OBJECT_STORAGE_BROWSER_PEER_TOKEN, standby, primary, 'standby', 390);
+  const wrongIssuer = await confirm(a.page, a.ticket);
+  assert.equal(wrongIssuer.status(), 409);
+  assert.equal((await wrongIssuer.json()).code, 'PAIR_OFFER_INVALID');
+  await a.page.getByText('对端凭据与当前配对信息不符或已过期', {exact: true}).waitFor();
+  const paired = [];
+  for (const [site, peer, role] of [[a, b, 'primary'], [b, a, 'standby']]) {
+    const response = await confirm(site.page, peer.ticket);
+    assert.equal(response.status(), 200);
+    const rule = await response.json();
+    assert.equal(rule.role, role);
+    assert.equal(rule.rule_rev, 2);
+    assert.equal(rule.write_epoch, 1);
+    await site.page.locator('#dr-pairing').waitFor({state: 'hidden'});
+    await site.page.locator('#dr-status').getByText(scopedName(rule.peer), {exact: true}).waitFor();
+    paired.push({role, site: rule.local.site_id, peer: rule.peer.site_id, revision: rule.rule_rev, epoch: rule.write_epoch});
+  }
+  return {direction, widths: [1440, 390], rejected_own_ticket_http: wrongIssuer.status(), paired};
+}
+
 async function run() {
   const phase = process.argv[2];
   const expectedPoint = process.env.OBJECT_STORAGE_DR_BROWSER_POINT;
@@ -356,6 +429,12 @@ async function run() {
   const browser = await chromium.launch({headless: true, executablePath: process.env.OBJECT_STORAGE_BROWSER_EXECUTABLE, timeout: 15000});
   const errors = [];
   try {
+    if (phase === 'pairing') {
+      const result = await checkPairing(browser, origin, errors);
+      assert.deepEqual(errors, []);
+      console.log(JSON.stringify(result));
+      return;
+    }
     const page = await browser.newPage({acceptDownloads: true, viewport: {width: 1280, height: 900}});
     page.setDefaultTimeout(8000);
     page.on('pageerror', (error) => errors.push(error.message));

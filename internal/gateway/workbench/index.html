@@ -184,6 +184,7 @@
             <div class="upload-grid">
               <form id="dr-offer" class="panel">
                 <h2>签发配对凭据</h2>
+                <dl id="dr-offer-context"></dl>
                 <label>本站角色 <select id="dr-role"><option value="primary">主站</option><option value="standby">备站</option></select></label>
                 <label>对端站点标识 <input id="dr-peer-site" required maxlength="63"></label>
                 <label>对端地域 <input id="dr-peer-region" required maxlength="63"></label>
@@ -194,6 +195,7 @@
               </form>
               <form id="dr-confirm" class="panel">
                 <h2>确认对端</h2>
+                <dl id="dr-confirm-context"></dl>
                 <label>对端签发的凭据 <textarea id="dr-peer-ticket" required maxlength="8192" rows="5" spellcheck="false"></textarea></label>
                 <button type="submit" class="secondary">确认配对</button>
               </form>

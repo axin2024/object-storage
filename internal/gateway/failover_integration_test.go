@@ -53,22 +53,44 @@ func TestMySQLFailoverFrom100AndReverse104WithWriteEpochs(t *testing.T) {
 		runDRBrowser(t, "objects", serverA, a.token, 0,
 			"OBJECT_STORAGE_BROWSER_BUCKET="+bucket, "OBJECT_STORAGE_BROWSER_REVIEWER="+reviewer.Token,
 			"OBJECT_STORAGE_BROWSER_READER="+reader.Token)
+		sites, err := json.Marshal([2]metadata.SiteBucket{a.SiteBucket, b.SiteBucket})
+		if err != nil {
+			t.Fatal(err)
+		}
+		runDRBrowser(t, "pairing", serverA, a.token, 0,
+			"OBJECT_STORAGE_BROWSER_PEER_ORIGIN="+serverB.URL,
+			"OBJECT_STORAGE_BROWSER_PEER_TOKEN="+b.token, "OBJECT_STORAGE_BROWSER_PAIRING_SITES="+string(sites))
+	} else {
+		offerA, err := a.store.PrepareReplicationPair(ctx, a.actor, a.Bucket,
+			metadata.ReplicationPairInput{Peer: b.SiteBucket, Role: "primary", Hash: "sha256"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		offerB, err := b.store.PrepareReplicationPair(ctx, b.actor, b.Bucket,
+			metadata.ReplicationPairInput{Peer: a.SiteBucket, Role: "standby", Hash: "sha256"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.store.ConfirmReplicationPair(ctx, a.actor, a.Bucket, offerB.Ticket, 1); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.store.ConfirmReplicationPair(ctx, b.actor, b.Bucket, offerA.Ticket, 1); err != nil {
+			t.Fatal(err)
+		}
 	}
-	offerA, err := a.store.PrepareReplicationPair(ctx, a.actor, a.Bucket,
-		metadata.ReplicationPairInput{Peer: b.SiteBucket, Role: "primary", Hash: "sha256"})
+	primary, err := a.store.ReplicationProgress(ctx, a.actor, a.Bucket)
 	if err != nil {
 		t.Fatal(err)
 	}
-	offerB, err := b.store.PrepareReplicationPair(ctx, b.actor, b.Bucket,
-		metadata.ReplicationPairInput{Peer: a.SiteBucket, Role: "standby", Hash: "sha256"})
+	standby, err := b.store.ReplicationProgress(ctx, b.actor, b.Bucket)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.store.ConfirmReplicationPair(ctx, a.actor, a.Bucket, offerB.Ticket, 1); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := b.store.ConfirmReplicationPair(ctx, b.actor, b.Bucket, offerA.Ticket, 1); err != nil {
-		t.Fatal(err)
+	if primary.Rule.ID != standby.Rule.ID || primary.Rule.PairedAt == nil || standby.Rule.PairedAt == nil ||
+		primary.Rule.Local != a.SiteBucket || primary.Rule.Peer != b.SiteBucket || primary.Rule.Role != "primary" ||
+		standby.Rule.Local != b.SiteBucket || standby.Rule.Peer != a.SiteBucket || standby.Rule.Role != "standby" ||
+		primary.Rule.Revision != 2 || standby.Rule.Revision != 2 || primary.Rule.WriteEpoch != 1 || standby.Rule.WriteEpoch != 1 {
+		t.Fatal("paired rules did not match both sites, directions, revisions and epochs")
 	}
 	const object = "journal/current.bin"
 	uploadPart := func(writeCtx context.Context, site replicaFixture, data []byte) (metadata.Upload, metadata.CompletionRequest) {
