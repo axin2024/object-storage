@@ -24,6 +24,15 @@ var (
 	ErrRetiredBlob = errors.New("blob generation was removed")
 )
 
+// ChecksumMismatch carries the digest of a fully read replica.
+type ChecksumMismatch struct {
+	Actual [sha256.Size]byte
+}
+
+func (*ChecksumMismatch) Error() string { return ErrChecksum.Error() }
+
+func (*ChecksumMismatch) Unwrap() error { return ErrChecksum }
+
 // Blob identifies a tenant-local block and the generation that owns its bytes.
 // A delayed delete for an older generation cannot remove a re-created block.
 type Blob struct {
@@ -157,8 +166,11 @@ func (s *Store) Verify(ctx context.Context, blob Blob) (int64, error) {
 	if err := errors.Join(err, file.Close()); err != nil {
 		return 0, fmt.Errorf("hash stored blob: %w", err)
 	}
-	if written != size || [sha256.Size]byte(hash.Sum(nil)) != blob.Digest {
+	if written != size {
 		return 0, ErrChecksum
+	}
+	if actual := [sha256.Size]byte(hash.Sum(nil)); actual != blob.Digest {
+		return 0, &ChecksumMismatch{Actual: actual}
 	}
 	return size, nil
 }

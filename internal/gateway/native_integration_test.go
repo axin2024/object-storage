@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -414,7 +415,8 @@ func TestMySQLGatewayResumesPartsAndRequiresTwoNodes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	object, err := store.Object(ctx, principal, "archive-files", "samples/文档.bin", receipts[0].ID, true)
+	const integrityFixtureKey = "samples/文档.bin"
+	object, err := store.Object(ctx, principal, "archive-files", integrityFixtureKey, receipts[0].ID, true)
 	if err != nil || len(object.Blocks) != 3 {
 		t.Fatalf("load object manifest for maintenance = %+v, %v", object, err)
 	}
@@ -439,13 +441,15 @@ func TestMySQLGatewayResumesPartsAndRequiresTwoNodes(t *testing.T) {
 		}
 		return indices
 	}
-	damage := func(blob node.Blob, index int) {
+	damage := func(blob node.Blob, index int) string {
 		t.Helper()
 		code := fmt.Sprintf("%x", blob.Digest)
 		path := filepath.Join(dataRoots[index], "blocks", fmt.Sprint(blob.Tenant), code[:2], fmt.Sprintf("%s-%d", code, blob.Generation))
-		if err := os.WriteFile(path, bytes.Repeat([]byte{0x7b}, 4<<20), 0o600); err != nil {
+		content := bytes.Repeat([]byte{0x7b + byte(index)}, 4<<20)
+		if err := os.WriteFile(path, content, 0o600); err != nil {
 			t.Fatal(err)
 		}
+		return digest(content)
 	}
 	checkOne := func(block metadata.ManifestBlock) metadata.CheckResult {
 		t.Helper()
@@ -467,7 +471,7 @@ func TestMySQLGatewayResumesPartsAndRequiresTwoNodes(t *testing.T) {
 	if len(indices) != 2 {
 		t.Fatalf("repair fixture has %d sources", len(indices))
 	}
-	damage(firstBlock.Blob, indices[0])
+	observedBeforeRepair := damage(firstBlock.Blob, indices[0])
 	repaired := checkOne(firstBlock)
 	if repaired.State != "healthy" || repaired.Healthy != 2 || len(copies(firstBlock.Blob)) != 2 {
 		t.Fatalf("damaged copy repair = %+v", repaired)
@@ -476,6 +480,35 @@ func TestMySQLGatewayResumesPartsAndRequiresTwoNodes(t *testing.T) {
 	if part := report.Parts[0]; part.State == nil || *part.State != "healthy" || part.CheckedAt == nil || part.Attempt != repaired.Attempt || part.Healthy != 2 {
 		t.Fatalf("report did not retain measured repair: %+v", part)
 	}
+	verifyMismatch := func(part metadata.PartHealth, block metadata.ManifestBlock, latest metadata.CheckResult, observedAt uint64, observed []string) {
+		t.Helper()
+		if part.State == nil || *part.State != latest.State || part.Attempt == nil || *part.Attempt != latest.Attempt || part.CheckedAt == nil {
+			t.Fatalf("incorrect latest check: %+v", part)
+		}
+		mismatch := part.Mismatch
+		if mismatch == nil || mismatch.Attempt != observedAt || mismatch.CheckedAt.IsZero() || mismatch.CheckedAt.After(*part.CheckedAt) ||
+			mismatch.Expected != hex.EncodeToString(block.Blob.Digest[:]) || !slices.Equal(mismatch.Observed, observed) {
+			t.Fatalf("incorrect digest evidence: %+v, expected observed digests %v", mismatch, observed)
+		}
+	}
+	verifyPath := "/v1/buckets/archive-files/integrity?key=" + url.QueryEscape(integrityFixtureKey) + fmt.Sprintf("&version_id=%d", receipts[0].ID)
+	var integrity metadata.Integrity
+	request(http.MethodGet, verifyPath, nil, "", http.StatusOK, &integrity)
+	verifyMismatch(integrity.Parts[0], firstBlock, repaired, repaired.Attempt, []string{observedBeforeRepair})
+	confirmed := checkOne(firstBlock)
+	if confirmed.State != "healthy" || confirmed.Attempt <= repaired.Attempt {
+		t.Fatalf("repair could not be verified again: %+v", confirmed)
+	}
+	integrity = metadata.Integrity{}
+	request(http.MethodGet, verifyPath, nil, "", http.StatusOK, &integrity)
+	verifyMismatch(integrity.Parts[0], firstBlock, confirmed, repaired.Attempt, []string{observedBeforeRepair})
+	runDRBrowser(t, "integrity", server, credential.Token, receipts[0].ID,
+		"OBJECT_STORAGE_BROWSER_BUCKET=archive-files", "OBJECT_STORAGE_BROWSER_INTEGRITY_KEY="+integrityFixtureKey,
+		"OBJECT_STORAGE_BROWSER_INTEGRITY_PART=1", "OBJECT_STORAGE_BROWSER_INTEGRITY_STATE=通过",
+		fmt.Sprintf("OBJECT_STORAGE_BROWSER_INTEGRITY_ATTEMPT=%d", confirmed.Attempt),
+		fmt.Sprintf("OBJECT_STORAGE_BROWSER_MISMATCH_ATTEMPT=%d", repaired.Attempt),
+		"OBJECT_STORAGE_BROWSER_INTEGRITY_EXPECTED="+hex.EncodeToString(firstBlock.Blob.Digest[:]),
+		"OBJECT_STORAGE_BROWSER_INTEGRITY_OBSERVED="+observedBeforeRepair)
 	t.Logf("block %d repaired from the second verified replica", firstBlock.ID)
 	fixtureSQL("UPDATE object_versions SET prune_after = UTC_TIMESTAMP(6) - INTERVAL 1 SECOND WHERE id = ?", receipts[0].ID)
 	protectionPath := fmt.Sprintf("/v1/buckets/archive-files/versions/%d/archive", receipts[0].ID)
@@ -600,19 +633,29 @@ func TestMySQLGatewayResumesPartsAndRequiresTwoNodes(t *testing.T) {
 	if drained.State != "retired" || drained.Remaining != 0 || drained.Requester == nil || drained.Approver == nil || len(copies(object.Blocks[1].Blob)) != 2 {
 		t.Fatalf("drain lost a verified active replacement = %+v", drained)
 	}
+	var failedDigests []string
 	for _, index := range copies(object.Blocks[1].Blob) {
-		damage(object.Blocks[1].Blob, index)
+		failedDigests = append(failedDigests, damage(object.Blocks[1].Blob, index))
 	}
+	slices.Sort(failedDigests)
 	failed := checkOne(object.Blocks[1])
 	if failed.State != "unrecoverable" || failed.Healthy != 0 {
 		t.Fatalf("all copies damaged = %+v", failed)
 	}
 	get(http.MethodGet, sharedPath, "bytes=0-99", "", http.StatusServiceUnavailable)
-	var integrity metadata.Integrity
+	integrity = metadata.Integrity{}
 	request(http.MethodGet, "/v1/buckets/archive-files/integrity?key=samples%2Fzz.bin", nil, "", http.StatusOK, &integrity)
 	if len(integrity.Parts) != 1 || integrity.Parts[0].State == nil || *integrity.Parts[0].State != "unrecoverable" {
 		t.Fatalf("integrity state = %+v", integrity)
 	}
+	verifyMismatch(integrity.Parts[0], object.Blocks[1], failed, failed.Attempt, failedDigests)
+	runDRBrowser(t, "integrity", server, credential.Token, integrity.Version.ID,
+		"OBJECT_STORAGE_BROWSER_BUCKET=archive-files", "OBJECT_STORAGE_BROWSER_INTEGRITY_KEY=samples/zz.bin",
+		"OBJECT_STORAGE_BROWSER_INTEGRITY_PART=1", "OBJECT_STORAGE_BROWSER_INTEGRITY_STATE=无可用副本",
+		fmt.Sprintf("OBJECT_STORAGE_BROWSER_INTEGRITY_ATTEMPT=%d", failed.Attempt),
+		fmt.Sprintf("OBJECT_STORAGE_BROWSER_MISMATCH_ATTEMPT=%d", failed.Attempt),
+		"OBJECT_STORAGE_BROWSER_INTEGRITY_EXPECTED="+hex.EncodeToString(object.Blocks[1].Blob.Digest[:]),
+		"OBJECT_STORAGE_BROWSER_INTEGRITY_OBSERVED="+strings.Join(failedDigests, ","))
 	var events []metadata.AuditEvent
 	request(http.MethodGet, "/v1/audit", nil, "", http.StatusOK, &events)
 	foundPrune := false

@@ -111,6 +111,34 @@ function row(target, fields) {
   target.append(tr);
 }
 
+function integrityRows(target, part) {
+  const last = labels[part.check_state] || '待巡检';
+  const attempt = part.check_attempt ? ` #${part.check_attempt}` : '';
+  row(target, [part.part_number, part.healthy_copies + ' / ' + part.target_copies, last + attempt + ' · ' + stamp(part.checked_at)]);
+  const mismatch = part.last_digest_mismatch;
+  if (!mismatch) return;
+  const expected = element('div');
+  const expectedValue = element('dd');
+  expectedValue.append(element('code', mismatch.expected_sha256));
+  expected.append(element('dt', '预期 SHA-256'), expectedValue);
+  const observed = element('div');
+  observed.append(element('dt', '实际 SHA-256'));
+  for (const digest of mismatch.observed_sha256) {
+    const value = element('dd');
+    value.append(element('code', digest));
+    observed.append(value);
+  }
+  const comparison = element('dl', undefined, 'digest-comparison');
+  comparison.append(expected, observed);
+  const details = element('td', undefined, 'digest-evidence');
+  details.colSpan = 3;
+  details.append(element('strong', `分片 ${part.part_number} 的最近摘要差异 · 巡检 #${mismatch.check_attempt}`),
+    element('small', stamp(mismatch.checked_at)), comparison);
+  const evidence = element('tr');
+  evidence.append(details);
+  target.append(evidence);
+}
+
 function empty(target, columns, text) {
   const tr = element('tr');
   const td = element('td', text, 'empty');
@@ -354,10 +382,7 @@ async function openDetails(item, source = state.detail?.source) {
     try {
       const result = await data(bucketAPI('integrity', {key: item.object_key, version_id: item.version_id}));
       if (state.detail !== detail) return;
-      for (const part of result.parts) {
-        const last = labels[part.check_state] || '待巡检';
-        row(byID('integrity-rows'), [part.part_number, part.healthy_copies + ' / ' + part.target_copies, last + ' · ' + stamp(part.checked_at)]);
-      }
+      for (const part of result.parts) integrityRows(byID('integrity-rows'), part);
     } catch (error) {
       if (state.detail === detail) message('detail-note', error.message, true);
     }

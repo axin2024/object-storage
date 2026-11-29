@@ -3,6 +3,7 @@ package metadata
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -139,11 +140,20 @@ func (s *Store) ListAudit(ctx context.Context, principal Principal, before uint6
 }
 
 type PartHealth struct {
-	Number    int        `json:"part_number"`
-	State     *string    `json:"check_state,omitempty"`
-	CheckedAt *time.Time `json:"checked_at,omitempty"`
-	Healthy   int        `json:"healthy_copies"`
-	Target    int        `json:"target_copies"`
+	Number    int             `json:"part_number"`
+	State     *string         `json:"check_state,omitempty"`
+	Attempt   *uint64         `json:"check_attempt,omitempty"`
+	CheckedAt *time.Time      `json:"checked_at,omitempty"`
+	Healthy   int             `json:"healthy_copies"`
+	Target    int             `json:"target_copies"`
+	Mismatch  *DigestMismatch `json:"last_digest_mismatch,omitempty"`
+}
+
+type DigestMismatch struct {
+	Attempt   uint64    `json:"check_attempt"`
+	CheckedAt time.Time `json:"checked_at"`
+	Expected  string    `json:"expected_sha256"`
+	Observed  []string  `json:"observed_sha256"`
 }
 
 type Integrity struct {
@@ -156,10 +166,13 @@ func (s *Store) ObjectIntegrity(ctx context.Context, principal Principal, bucket
 	if err != nil {
 		return Integrity{}, err
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT p.part_number, b.last_check_state, c.checked_at, bk.replica_count,
-		(SELECT COUNT(*) FROM replicas r JOIN nodes n ON n.id = r.node_id WHERE r.block_id = b.id AND r.state = 'healthy' AND n.state = 'active')
+	rows, err := s.db.QueryContext(ctx, `SELECT p.part_number, b.last_check_state, c.attempt, c.checked_at, bk.replica_count,
+		(SELECT COUNT(*) FROM replicas r JOIN nodes n ON n.id = r.node_id WHERE r.block_id = b.id AND r.state = 'healthy' AND n.state = 'active'),
+		b.digest, m.attempt, m.checked_at, m.observed_mismatches
 		FROM manifest_parts p JOIN blocks b ON b.id = p.block_id JOIN buckets bk ON bk.id = ?
-		LEFT JOIN block_checks c ON c.block_id = b.id AND c.attempt = b.check_attempt
+		LEFT JOIN block_checks c ON c.block_id = b.id AND c.attempt = (
+			SELECT latest.attempt FROM block_checks latest WHERE latest.block_id = b.id ORDER BY latest.attempt DESC LIMIT 1)
+		LEFT JOIN block_checks m ON m.block_id = b.id AND m.attempt = b.last_mismatch_attempt
 		WHERE p.version_id = ? AND p.tenant_id = ? ORDER BY p.part_number`, object.BucketID, object.ID, principal.tenant)
 	if err != nil {
 		return Integrity{}, err
@@ -168,8 +181,19 @@ func (s *Store) ObjectIntegrity(ctx context.Context, principal Principal, bucket
 	result := Integrity{Version: object.Version, Parts: make([]PartHealth, 0)}
 	for rows.Next() {
 		var row PartHealth
-		if err := rows.Scan(&row.Number, &row.State, &row.CheckedAt, &row.Target, &row.Healthy); err != nil {
+		var digest, observed []byte
+		var attempt *uint64
+		var checked *time.Time
+		if err := rows.Scan(&row.Number, &row.State, &row.Attempt, &row.CheckedAt, &row.Target, &row.Healthy,
+			&digest, &attempt, &checked, &observed); err != nil {
 			return Integrity{}, err
+		}
+		if attempt != nil && checked != nil {
+			mismatch := DigestMismatch{Attempt: *attempt, CheckedAt: *checked, Expected: hex.EncodeToString(digest)}
+			if err := json.Unmarshal(observed, &mismatch.Observed); err != nil {
+				return Integrity{}, fmt.Errorf("decode observed digests: %w", err)
+			}
+			row.Mismatch = &mismatch
 		}
 		result.Parts = append(result.Parts, row)
 	}

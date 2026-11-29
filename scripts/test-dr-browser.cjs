@@ -316,6 +316,38 @@ async function checkObjects(browser, page, origin, errors) {
     desktop_width: 1280, mobile_widths: [390, 320]};
 }
 
+async function checkIntegrity(page, origin, expectedVersion) {
+  const key = process.env.OBJECT_STORAGE_BROWSER_INTEGRITY_KEY;
+  const part = process.env.OBJECT_STORAGE_BROWSER_INTEGRITY_PART;
+  const state = process.env.OBJECT_STORAGE_BROWSER_INTEGRITY_STATE;
+  const check = Number(process.env.OBJECT_STORAGE_BROWSER_INTEGRITY_ATTEMPT);
+  const mismatch = Number(process.env.OBJECT_STORAGE_BROWSER_MISMATCH_ATTEMPT);
+  const expected = process.env.OBJECT_STORAGE_BROWSER_INTEGRITY_EXPECTED;
+  const observed = process.env.OBJECT_STORAGE_BROWSER_INTEGRITY_OBSERVED.split(',');
+  const widths = [1280, 390];
+  for (const width of widths) {
+    await page.setViewportSize({width, height: 900});
+    await connect(page, origin, process.env.OBJECT_STORAGE_DR_BROWSER_TOKEN);
+    await page.locator('#prefix').fill(key);
+    await page.getByLabel('包含历史版本').check();
+    await page.getByRole('button', {name: '筛选', exact: true}).click();
+    const object = page.locator('#object-rows tr').filter({hasNotText: /删除标记|已清理/});
+    await useKey(page, object.getByRole('button', {name: key, exact: true}));
+    assert.equal(await page.locator('#object-detail').getByText('版本 ID', {exact: true}).evaluate(node => node.nextElementSibling.textContent), expectedVersion);
+    const panel = page.locator('#integrity-table');
+    const evidence = panel.locator('.digest-evidence').filter({hasText: `分片 ${part} 的最近摘要差异 · 巡检 #${mismatch}`});
+    await evidence.waitFor();
+    assert.match(await evidence.evaluate(node => node.closest('tr').previousElementSibling.textContent), new RegExp(`${state} #${check} · `));
+    await evidence.getByText('预期 SHA-256', {exact: true}).waitFor();
+    await evidence.getByText('实际 SHA-256', {exact: true}).waitFor();
+    assert.deepEqual(await evidence.locator('code').allTextContents(), [expected, ...observed]);
+    assert.equal(await panel.evaluate(node => node.scrollWidth <= node.clientWidth + 1), true);
+    await evidence.scrollIntoViewIfNeeded();
+    await capture(page, `digest-${check === mismatch ? 'unrecoverable' : 'repaired'}-${width}`);
+  }
+  return {phase: 'integrity', version: Number(expectedVersion), part: Number(part), state, check, mismatch, expected, observed, widths};
+}
+
 async function run() {
   const phase = process.argv[2];
   const expectedPoint = process.env.OBJECT_STORAGE_DR_BROWSER_POINT;
@@ -327,6 +359,12 @@ async function run() {
     const page = await browser.newPage({acceptDownloads: true, viewport: {width: 1280, height: 900}});
     page.setDefaultTimeout(8000);
     page.on('pageerror', (error) => errors.push(error.message));
+    if (phase === 'integrity') {
+      const result = await checkIntegrity(page, origin, expectedPoint);
+      assert.deepEqual(errors, []);
+      console.log(JSON.stringify(result));
+      return;
+    }
     if (phase === 'objects') {
       await connect(page, origin, process.env.OBJECT_STORAGE_DR_BROWSER_TOKEN);
       const result = await checkObjects(browser, page, origin, errors);

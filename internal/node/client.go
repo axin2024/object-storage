@@ -141,6 +141,15 @@ func (c *Client) send(ctx context.Context, method string, blob Blob, query strin
 	case http.StatusNotFound:
 		return nil, fs.ErrNotExist
 	case http.StatusUnprocessableEntity:
+		if method == http.MethodPost && query == "verify" {
+			var mismatch ChecksumMismatch
+			actual := response.Header.Get(observedDigestHeader)
+			if len(actual) == hex.EncodedLen(len(mismatch.Actual)) {
+				if _, err := hex.Decode(mismatch.Actual[:], []byte(actual)); err == nil && mismatch.Actual != blob.Digest {
+					return nil, &mismatch
+				}
+			}
+		}
 		return nil, ErrChecksum
 	case http.StatusGone:
 		return nil, ErrRetiredBlob

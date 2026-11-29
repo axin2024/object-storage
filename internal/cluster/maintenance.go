@@ -2,11 +2,14 @@ package cluster
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/axin2024/object-storage/internal/metadata"
+	"github.com/axin2024/object-storage/internal/node"
 )
 
 func (c *Controller) CheckNext(ctx context.Context) (metadata.CheckResult, bool, error) {
@@ -14,23 +17,29 @@ func (c *Controller) CheckNext(ctx context.Context) (metadata.CheckResult, bool,
 	if err != nil || !ok {
 		return metadata.CheckResult{}, false, err
 	}
-	healthy, readable, err := c.reconcileBlock(ctx, claim.Block, claim.Target)
+	status, err := c.reconcileBlock(ctx, claim.Block, claim.Target)
 	if err != nil {
 		return metadata.CheckResult{}, true, err
 	}
-	result, err := c.store.FinishCheck(ctx, claim, healthy, readable)
+	result, err := c.store.FinishCheck(ctx, claim, status.healthy, status.readable, status.mismatches)
 	return result, true, err
 }
 
-func (c *Controller) reconcileBlock(ctx context.Context, block metadata.Block, target int) (int, bool, error) {
+type reconciliation struct {
+	healthy    int
+	readable   bool
+	mismatches []string
+}
+
+func (c *Controller) reconcileBlock(ctx context.Context, block metadata.Block, target int) (reconciliation, error) {
+	var status reconciliation
 	if target == 0 {
-		return 0, false, nil
+		return status, nil
 	}
 	candidates, err := c.store.ReplicaCandidates(ctx, block.ID)
 	if err != nil {
-		return 0, false, err
+		return status, err
 	}
-	var active int
 	var readable []metadata.Replica
 	for _, candidate := range candidates {
 		if !candidateReadable(candidate) {
@@ -38,37 +47,46 @@ func (c *Controller) reconcileBlock(ctx context.Context, block metadata.Block, t
 		}
 		failure, observation := c.verifyReplica(ctx, block, candidate)
 		if observation != nil {
-			return 0, false, observation
+			return status, observation
 		}
 		if failure == nil {
 			readable = append(readable, candidate)
 			if candidate.Node.State == "active" {
-				active++
+				status.healthy++
 			}
 		}
+		var mismatch *node.ChecksumMismatch
+		if errors.As(failure, &mismatch) {
+			status.mismatches = append(status.mismatches, hex.EncodeToString(mismatch.Actual[:]))
+		}
 	}
+	slices.Sort(status.mismatches)
+	status.mismatches = slices.Compact(status.mismatches)
 	if err := ctx.Err(); err != nil {
-		return 0, false, err
+		return status, err
 	}
-	if active >= target || len(readable) == 0 {
-		return active, len(readable) != 0, nil
+	status.readable = len(readable) != 0
+	if status.healthy >= target || !status.readable {
+		return status, nil
 	}
 	file, settle, err := c.openSpool(ctx, "repair-*")
 	if err != nil {
-		return 0, false, fmt.Errorf("stage repair source: %w", err)
+		return status, fmt.Errorf("stage repair source: %w", err)
 	}
 	defer settle()
 	if err := c.fetchVerified(ctx, block, readable, file); err != nil {
 		if errors.Is(err, ErrNoReadableReplica) {
-			return 0, false, nil
+			status.healthy, status.readable = 0, false
+			return status, nil
 		}
-		return 0, false, err
+		return status, err
 	}
 	count, err := c.place(ctx, block, target, file)
 	if ctx.Err() != nil {
-		return 0, false, errors.Join(err, ctx.Err())
+		return status, errors.Join(err, ctx.Err())
 	}
-	return count, true, nil
+	status.healthy = count
+	return status, nil
 }
 
 func (c *Controller) CollectNext(ctx context.Context, grace time.Duration) (bool, error) {
@@ -95,9 +113,9 @@ func (c *Controller) DrainNext(ctx context.Context) (metadata.DrainStatus, bool,
 	}
 	var progressed bool
 	if claim.Block.ID != 0 {
-		var healthy int
-		healthy, _, err = c.reconcileBlock(ctx, claim.Block, claim.Target)
-		if err == nil && healthy >= claim.Target {
+		var status reconciliation
+		status, err = c.reconcileBlock(ctx, claim.Block, claim.Target)
+		if err == nil && status.healthy >= claim.Target {
 			progressed, err = c.removeReplica(ctx, claim.Block, claim.NodeID, true)
 		}
 	}

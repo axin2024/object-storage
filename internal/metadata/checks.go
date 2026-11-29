@@ -3,6 +3,7 @@ package metadata
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -63,7 +64,7 @@ func (s *Store) ClaimCheck(ctx context.Context) (CheckLease, bool, error) {
 	return claim, true, tx.Commit()
 }
 
-func (s *Store) FinishCheck(ctx context.Context, claim CheckLease, healthy int, readable bool) (CheckResult, error) {
+func (s *Store) FinishCheck(ctx context.Context, claim CheckLease, healthy int, readable bool, mismatches []string) (CheckResult, error) {
 	if claim.ID == 0 || claim.Attempt == 0 || healthy < 0 {
 		return CheckResult{}, ErrInvalid
 	}
@@ -74,19 +75,30 @@ func (s *Store) FinishCheck(ctx context.Context, claim CheckLease, healthy int, 
 	} else if healthy < claim.Target {
 		result.State, delay = "degraded", time.Minute
 	}
+	var mismatchAttempt *uint64
+	var observed []byte
+	if len(mismatches) > 0 {
+		encoded, err := json.Marshal(mismatches)
+		if err != nil {
+			return CheckResult{}, fmt.Errorf("encode observed digests: %w", err)
+		}
+		observed = encoded
+		mismatchAttempt = &claim.Attempt
+	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return CheckResult{}, err
 	}
 	defer tx.Rollback()
 	update, err := tx.ExecContext(ctx, `UPDATE blocks SET last_check_state = ?, check_lease_until = NULL,
+		last_mismatch_attempt = COALESCE(?, last_mismatch_attempt),
 		next_check_at = TIMESTAMPADD(SECOND, ?, UTC_TIMESTAMP(6)) WHERE id = ? AND state = 'active'
-		AND check_attempt = ? AND check_lease_until > UTC_TIMESTAMP(6)`, result.State, int64(delay.Seconds()), claim.ID, claim.Attempt)
+		AND check_attempt = ? AND check_lease_until > UTC_TIMESTAMP(6)`, result.State, mismatchAttempt, int64(delay.Seconds()), claim.ID, claim.Attempt)
 	if err := requireAffected(update, err); err != nil {
 		return CheckResult{}, fmt.Errorf("settle block check: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO block_checks (block_id, attempt, state, target_copies, healthy_copies)
-		VALUES (?, ?, ?, ?, ?)`, claim.ID, claim.Attempt, result.State, claim.Target, healthy); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO block_checks (block_id, attempt, state, target_copies, healthy_copies, observed_mismatches)
+		VALUES (?, ?, ?, ?, ?, ?)`, claim.ID, claim.Attempt, result.State, claim.Target, healthy, observed); err != nil {
 		return CheckResult{}, fmt.Errorf("record block check: %w", err)
 	}
 	return result, tx.Commit()

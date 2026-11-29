@@ -13,6 +13,8 @@ import (
 	"strings"
 )
 
+const observedDigestHeader = "X-Blob-Observed-SHA256"
+
 type nodeHandler struct {
 	store  *Store
 	digest [sha256.Size]byte
@@ -85,6 +87,10 @@ func (h nodeHandler) blob(response http.ResponseWriter, request *http.Request) {
 		}
 		size, err := h.store.Verify(request.Context(), blob)
 		if err != nil {
+			var mismatch *ChecksumMismatch
+			if errors.As(err, &mismatch) {
+				response.Header().Set(observedDigestHeader, hex.EncodeToString(mismatch.Actual[:]))
+			}
 			h.writeError(response, "verify", err)
 			return
 		}
