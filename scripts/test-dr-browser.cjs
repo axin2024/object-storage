@@ -158,8 +158,18 @@ async function checkObjects(browser, page, origin, errors) {
 
   await page.getByRole('button', {name: '归档保护与解除'}).click();
   assert.equal(await page.locator('#archive-version').inputValue(), String(version.version_id));
+  const future = new Date(Date.now() + 2 * 86400000);
+  const localFuture = new Date(future.getTime() - future.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+  await page.locator('#archive-until').fill(localFuture);
   await page.locator('#archive-reason').fill('独立复核演练');
-  await page.getByRole('button', {name: '保存保护'}).click();
+  const [protectedResponse] = await Promise.all([
+    page.waitForResponse(response => response.request().method() === 'PUT' && response.url().endsWith('/archive')),
+    page.getByRole('button', {name: '保存保护'}).click(),
+  ]);
+  assert.equal(protectedResponse.status(), 200);
+  const protection = await protectedResponse.json();
+  assert.equal(protection.version_id, version.version_id);
+  assert.equal(Date.parse(protection.retain_until), Date.parse(localFuture));
   await page.locator('#archive-status').getByText('🔒 已冻结', {exact: true}).waitFor();
   await capture(page, 'frozen-version-1280');
   await page.locator('#archive-release-reason').fill('已复核历史归档');
@@ -182,9 +192,10 @@ async function checkObjects(browser, page, origin, errors) {
   await reviewer.locator('#archive-version').fill(String(version.version_id));
   await reviewer.getByRole('button', {name: '查询归档保护'}).click();
   await reviewer.getByRole('button', {name: '确认解除'}).click();
-  await reviewer.locator('#archive-status').getByText('无有效锁定', {exact: true}).waitFor();
+  await reviewer.locator('#archive-status').getByText('🔒 保留期内', {exact: true}).waitFor();
   await page.getByRole('button', {name: '查询归档保护'}).click();
-  await page.locator('#archive-status').getByText('无有效锁定', {exact: true}).waitFor();
+  await page.locator('#archive-status').getByText('🔒 保留期内', {exact: true}).waitFor();
+  await capture(page, 'retained-after-thaw-390');
   await useKey(page, page.getByRole('button', {name: '返回原版本'}));
   await page.locator('#object-detail').getByText(version.sha256, {exact: true}).waitFor();
   assert.equal(await page.locator('#detail-heading').textContent(), key);
@@ -195,10 +206,39 @@ async function checkObjects(browser, page, origin, errors) {
   await page.locator('#quota-form:not([hidden])').waitFor();
   assert.ok(Number(await page.locator('#quota-bytes').inputValue()) > content.length);
   await page.locator('#audit-rows tr').filter({hasText: key}).filter({hasText: '发布对象'}).first().waitFor();
+  const bucket = process.env.OBJECT_STORAGE_BROWSER_BUCKET;
+  const versionPath = new URL(`/v1/buckets/${bucket}/object`, origin);
+  versionPath.searchParams.set('key', key);
+  versionPath.searchParams.set('expected_version', version.version_id);
+  const deleted = await page.request.delete(versionPath.href, {
+    headers: {Authorization: `Bearer ${process.env.OBJECT_STORAGE_DR_BROWSER_TOKEN}`},
+  });
+  assert.equal(deleted.status(), 200);
+  const marker = await deleted.json();
+  assert.equal(marker.kind, 'delete_marker');
+  await page.locator('[data-view="objects"]').click();
+  await page.getByLabel('包含历史版本').check();
+  await page.getByRole('button', {name: '筛选', exact: true}).click();
+  const markerRow = page.locator('#object-rows tr').filter({hasText: key}).filter({hasText: '删除标记'});
+  await useKey(page, markerRow.getByRole('button', {name: key, exact: true}));
+  await page.locator('#object-detail').getByText('删除标记', {exact: true}).waitFor();
+  assert.equal(await page.locator('#download-row').isVisible(), false);
+  await useKey(page, page.getByRole('button', {name: '本对象的版本'}));
+  const timeline = page.locator('#version-history');
+  await timeline.getByText('删除标记', {exact: true}).waitFor();
+  await timeline.getByText(`数据版本 · ${version.sha256}`, {exact: true}).waitFor();
+  await capture(page, 'retained-version-and-delete-marker-390');
+  await useKey(page, timeline.getByRole('button', {name: new RegExp(`^版本 #${version.version_id} ·`)}));
+  await page.locator('#object-detail').getByText(version.sha256, {exact: true}).waitFor();
+  const [originalDownload] = await Promise.all([
+    page.waitForEvent('download'), useKey(page, page.getByRole('button', {name: '下载此版本'})),
+  ]);
+  assert.equal(createHash('sha256').update(readFileSync(await originalDownload.path())).digest('hex'), version.sha256);
   return {phase: 'objects', chrome_version: browser.version(), upload_session: session, version: version.version_id, sha256: version.sha256,
     uploaded_part_numbers: parts.map(path => Number(path.split('/').at(-1))), self_review_http: selfReview.status(),
     reviewed_by_independent_credential: true, replica_nodes: replicas.parts.map(part => part.replicas[0].node),
     reader_report_http: 403, copied_path_verified: true, usage_publish_audit_verified: true,
+    retained_until: protection.retain_until, delete_marker: marker.version_id, original_readable_from_history: true,
     desktop_width: 1280, mobile_widths: [390, 320]};
 }
 

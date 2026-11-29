@@ -308,6 +308,12 @@ async function withDeleteBatch(action) {
   }
 }
 
+function versionState(item) {
+  if (item.kind === 'delete_marker') return '删除标记';
+  if (item.pruned_at) return '已清理';
+  return '数据版本';
+}
+
 async function openDetails(item, source = state.detail?.source) {
   const detail = {item, source, bucket: state.bucket, version: item.version_id,
     path: bucketAPI('object', {key: item.object_key, version_id: item.version_id})};
@@ -316,7 +322,7 @@ async function openDetails(item, source = state.detail?.source) {
   byID('detail-heading').textContent = item.object_key;
   description(byID('object-detail'), [
     ['存储桶', detail.bucket], ['版本 ID', item.version_id], ['版本序号', item.revision], ['大小', size(item.bytes)],
-    ['创建时间', stamp(item.created_at)], ['SHA-256', item.sha256 || '—'],
+    ['创建时间', stamp(item.created_at)], ['版本状态', versionState(item)], ['SHA-256', item.sha256 || '—'],
   ]);
   byID('download-row').hidden = !active;
   byID('open-version-archive').hidden = item.kind !== 'object';
@@ -369,7 +375,7 @@ async function loadObjectVersions(detail, cursor = '') {
     const row = element('li');
     const version = action(`版本 #${item.version_id} · ${stamp(item.created_at)}`, () => openDetails(item, detail.source), 'object-key', 'detail-note');
     version.setAttribute('aria-current', String(item.version_id === detail.version));
-    row.append(version, element('small', item.sha256 || (item.kind === 'delete_marker' ? '删除标记' : '暂无摘要')));
+    row.append(version, element('small', versionState(item) + (item.sha256 ? ' · ' + item.sha256 : '')));
     list.append(row);
   }
   if (page.next_cursor && matches.length === page.items.length) {
