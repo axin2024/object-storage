@@ -21,11 +21,53 @@ async function capture(page, name) {
   if (evidence) await page.screenshot({path: join(evidence, `${name}.png`)});
 }
 
-async function connect(page, origin, token) {
-  await page.goto(origin, {timeout: 8000});
+async function authenticate(page, token) {
   await page.getByLabel('访问令牌').fill(token);
   await page.getByRole('button', {name: '连接工作台'}).click();
   await page.locator('#bucket').selectOption(process.env.OBJECT_STORAGE_BROWSER_BUCKET);
+}
+
+async function connect(page, origin, token) {
+  await page.goto(origin, {timeout: 8000});
+  await authenticate(page, token);
+}
+
+async function checkPublicGates(browser, page, origin, token, version) {
+  const qa = process.env.OBJECT_STORAGE_BROWSER_QA;
+  const output = process.env.OBJECT_STORAGE_BROWSER_EVIDENCE;
+  if (!qa || !output) return;
+  const {captureVisualStates} = require(join(qa, 'visual-check.cjs'));
+  const {measureColdLoads} = require(join(qa, 'cold-load.cjs'));
+  const {measureLoadedTabs} = require(join(qa, 'loaded-tabs.cjs'));
+  const prepare = current => authenticate(current, token);
+  await captureVisualStates(chromium, {
+    project: 'object-storage', executablePath: process.env.OBJECT_STORAGE_BROWSER_EXECUTABLE,
+    output: join(output, 'visual'), target: origin, prepare,
+    content: '#object-rows', control: '#object-rows button.object-key',
+    exercise: async current => {
+      await current.keyboard.press('Enter');
+      await current.locator('#object-detail').getByText(version.sha256, {exact: true}).waitFor();
+    },
+  });
+  await measureColdLoads(browser, {
+    project: 'object-storage', target: new URL(origin).href, selector: '#object-rows button.object-key', prepare,
+    output: join(output, 'cold-load.json'), milestones: ['navigation', 'browser credential entry', 'bucket selection', 'version key visible'],
+  });
+  await page.goto(origin);
+  await prepare(page);
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({width, height: 844});
+    await measureLoadedTabs(page, {
+      project: 'object-storage', output: join(output, `loaded-tabs-${width}.json`),
+      switches: [{label: '对象与版本 → 容量与审计', control: '[data-view="usage"]', feedback: '[data-view="usage"][aria-current="page"]',
+        prepare: async current => {
+          await current.locator('[data-view="usage"]').click();
+          await current.locator('#usage:not([hidden])').waitFor();
+          await current.locator('[data-view="objects"]').click();
+          await current.locator('#object-rows button.object-key').waitFor();
+        }}],
+    });
+  }
 }
 
 async function checkObjects(browser, page, origin, errors) {
@@ -117,6 +159,7 @@ async function checkObjects(browser, page, origin, errors) {
   await page.locator('#object-detail').getByText(version.sha256, {exact: true}).waitFor();
   assert.equal(await page.locator('#detail-heading').textContent(), key);
   await capture(page, 'returned-to-original-version-390');
+  await checkPublicGates(browser, page, origin, process.env.OBJECT_STORAGE_DR_BROWSER_TOKEN, version);
   return {phase: 'objects', chrome_version: browser.version(), upload_session: session, version: version.version_id, sha256: version.sha256,
     uploaded_part_numbers: parts.map(path => Number(path.split('/').at(-1))), self_review_http: selfReview.status(),
     reviewed_by_independent_credential: true, desktop_width: 1280, mobile_widths: [390, 320]};

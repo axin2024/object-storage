@@ -280,7 +280,11 @@ func runDRBrowser(t *testing.T, phase string, server *httptest.Server, token str
 	if script == "" {
 		return
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 55*time.Second)
+	timeout := 55 * time.Second
+	if phase == "objects" && os.Getenv("OBJECT_STORAGE_BROWSER_QA") != "" {
+		timeout = 110 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 	command := exec.CommandContext(ctx, "node", script, phase)
 	command.Env = append(os.Environ(), "OBJECT_STORAGE_DR_BROWSER_ORIGIN="+server.URL, "OBJECT_STORAGE_DR_BROWSER_TOKEN="+token,
