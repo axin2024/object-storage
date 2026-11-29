@@ -130,5 +130,9 @@ dd { margin: 0; }
 @media (max-width: 510px) {
   .upload-grid, .metrics { grid-template-columns: 1fr; }
   th, td { padding: 8px 9px; }
+  #dr-queue table { table-layout: fixed; }
+  #dr-queue :is(th, td) { padding-inline: 6px; overflow-wrap: anywhere; }
+  #dr-queue th:first-child { width: 18%; }
+  #dr-queue th:nth-child(3) { width: 26%; white-space: normal; }
   .page-header { align-items: center; }
 }

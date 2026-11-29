@@ -449,6 +449,7 @@ async function checkReplicationQueue(browser, origin, errors) {
   await version(standby).getByText(env.OBJECT_STORAGE_BROWSER_QUEUE_SHA256, {exact: true}).waitFor();
   assert.equal(await standby.locator('#dr-queue-version').evaluate(node => node === document.activeElement), true);
   assert.equal(await standby.evaluate(() => document.documentElement.scrollWidth), 390);
+  assert.equal(await queue(standby).locator('.table-wrap').evaluate(node => node.scrollWidth <= node.clientWidth), true);
   await capture(standby, 'queued-version-missing-part-390');
   const crossSite = await standby.request.get(`${env.OBJECT_STORAGE_BROWSER_PEER_ORIGIN}/v1/buckets/${env.OBJECT_STORAGE_BROWSER_PEER_BUCKET}/replication/queue/1`, {
     headers: {Authorization: `Bearer ${env.OBJECT_STORAGE_DR_BROWSER_TOKEN}`},
