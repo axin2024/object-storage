@@ -7,6 +7,10 @@ const drCheck = {verified: '已核验', incomplete: '无法完整恢复', pendin
   pruned: '内容已回收', damaged: '校验失败'};
 const drEvent = {fence: '隔离写端', promote: '提升主站', rejoin: '备站重新接入'};
 
+function siteLabel(site) {
+  return site ? `${site.site_id} · ${site.tenant}/${site.bucket}` : '—';
+}
+
 function gapLabel(gap) {
   return gap?.length ? gap.join('–') : '无';
 }
@@ -76,8 +80,22 @@ async function loadDisaster(revision) {
   const choices = byID('dr-point');
   choices.replaceChildren(...points.map(point => new Option(
     `#${point.recovery_point_id} · 水位 ${point.checkpoint_seq} · ${drCheck[point.state]}`, point.recovery_point_id)));
-  if (points.some(point => String(point.recovery_point_id) === dr.pointID)) choices.value = dr.pointID;
-  else dr.pointID = choices.value;
+  const chosen = points.find(point => String(point.recovery_point_id) === dr.pointID)
+    || points.find(point => point.active && point.state === 'verified') || points[0];
+  choices.value = chosen ? String(chosen.recovery_point_id) : '';
+  byID('dr-recovery-direction').textContent = rule.role === 'standby'
+    ? `${siteLabel(rule.peer)} → ${siteLabel(rule.local)}`
+    : `${siteLabel(rule.local)} → ${siteLabel(rule.peer)}`;
+  const catalog = byID('dr-point-rows');
+  catalog.replaceChildren();
+  for (const point of points) {
+    const id = String(point.recovery_point_id);
+    const select = action('#' + id, () => openDRPoint(id));
+    select.dataset.point = id;
+    row(catalog, [select, stamp(point.created_at), point.checkpoint_seq, point.verified_at ? stamp(point.verified_at) : '暂无校验',
+      drCheck[point.state] + (point.active ? '' : ' · 已过期')]);
+  }
+  if (!points.length) empty(catalog, 5, '暂无恢复点');
   byID('dr-open-point').hidden = !points.length;
   const entries = byID('dr-reports');
   entries.replaceChildren();
@@ -86,8 +104,11 @@ async function loadDisaster(revision) {
       gapLabel(report.gap_range), report.elapsed_ms + ' ms', stamp(report.recorded_at)]);
   }
   if (!reports.length) empty(entries, 7, '暂无演练记录');
-  if (dr.pointID) await openDRPoint(dr.pointID, 0, revision);
-  else byID('dr-manifest').hidden = true;
+  if (chosen) await openDRPoint(String(chosen.recovery_point_id), 0, revision);
+  else {
+    dr.pointID = '';
+    byID('dr-manifest').hidden = true;
+  }
 }
 
 function drTicket(label, ticket) {
@@ -103,25 +124,35 @@ function pointAPI(resource = '', params) {
 
 async function openDRPoint(point, after = 0, revision = state.revision) {
   const next = point !== dr.pointID;
-  if (next) byID('dr-prefix').value = '';
+  if (next) {
+    byID('dr-prefix').value = '';
+    byID('dr-manifest').hidden = true;
+    dr.page = null;
+    dr.after = 0;
+  }
   dr.pointID = point;
   discardPreview();
   const page = await data(pointAPI('', {prefix: byID('dr-prefix').value, limit: 50, after: after || ''}));
   if (revision !== state.revision || point !== dr.pointID) return;
   dr.page = page;
   dr.after = after;
+  byID('dr-point').value = point;
+  for (const control of byID('dr-point-rows').querySelectorAll('[data-point]')) {
+    control.setAttribute('aria-current', String(control.dataset.point === point));
+  }
   const item = page.point;
   const pending = item.state === 'pending';
   const table = byID('dr-entries');
   table.replaceChildren();
   description(byID('dr-point-status'), [
     ['恢复点', '#' + item.recovery_point_id], ['核验状态', drCheck[item.state] + (item.active ? '' : ' · 已过期')],
+    ['所选站点', siteLabel(dr.rule?.local)], ['生成时间', stamp(item.created_at)], ['最近校验', item.verified_at ? stamp(item.verified_at) : '暂无校验'],
     ['确认水位', item.checkpoint_seq], ['核验水位', item.verified_seq], ['清单摘要', item.manifest_hash],
     ['版本数', item.version_count], ['已核验对象', item.verified_objects], ['删除标记', item.delete_markers],
     ['已回收对象', item.pruned_objects], ['受损对象', item.damaged_objects], ['有效至', stamp(item.expires_at)],
   ]);
-  for (const entry of page.entries) row(table, [entry.source_seq, entry.object_key, size(entry.bytes), drCheck[entry.result]]);
-  if (!page.entries.length) empty(table, 4, '此页无匹配版本');
+  for (const entry of page.entries) row(table, [entry.source_seq, entry.object_key, '#' + entry.version_id, size(entry.bytes), drCheck[entry.result]]);
+  if (!page.entries.length) empty(table, 5, '此页无匹配版本');
   byID('dr-verify').hidden = !pending || !item.active || !state.buckets.get(state.bucket)?.can_admin;
   byID('dr-restore').hidden = pending || !item.active || !page.entries.length;
   byID('dr-attest').hidden = pending;
@@ -215,15 +246,28 @@ submitDR('dr-fence', async () => {
 });
 for (const id of ['dr-known-high', 'dr-isolation']) listen(id, 'input', discardPreview);
 submitDR('dr-preview', async () => {
+  const selection = dr.page;
   const proof = byID('dr-isolation').value.trim();
-  const result = await drSubmit(pointAPI('/preview'), {known_source_high_water: byID('dr-known-high').valueAsNumber || 0,
+  const knownHigh = byID('dr-known-high').valueAsNumber || 0;
+  const result = await drSubmit(pointAPI('/preview'), {known_source_high_water: knownHigh,
     isolation_receipt: proof});
+  if (state.view !== 'disaster' || dr.page !== selection || byID('dr-isolation').value.trim() !== proof ||
+      (byID('dr-known-high').valueAsNumber || 0) !== knownHigh) return;
   dr.preview = {...result, proof};
   description(byID('dr-preview-result'), [
+    ['恢复点', '#' + result.point.recovery_point_id], ['当前源站', siteLabel(result.rule.peer)], ['拟切站', siteLabel(result.rule.local)],
+    ['主站隔离', result.isolation_verified ? '隔离凭据已核验' : '隔离依据尚未核验'],
     ['源站末序号', result.known_source_high_water || '未知'], ['可确认水位', result.point.checkpoint_seq],
     ['待核区间', gapLabel(result.gap_range)], ['已核验对象', result.confirmed_objects],
     ['操作范围', result.can_promote ? '可提升为写站' : '只读演练'],
   ]);
+  if (!result.isolation_verified) {
+    const link = action('定位隔离凭据', () => byID('dr-isolation').focus());
+    byID('dr-preview-result').append(element('dt', '隔离条件'));
+    const detail = element('dd');
+    detail.append(link);
+    byID('dr-preview-result').append(detail);
+  }
   byID('dr-preview-result').hidden = false;
   byID('dr-promote').hidden = !result.can_promote;
 });

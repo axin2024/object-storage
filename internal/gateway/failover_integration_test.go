@@ -37,6 +37,18 @@ func TestMySQLFailoverFrom100AndReverse104WithWriteEpochs(t *testing.T) {
 	serverA, serverB := httptest.NewServer(handlerA), httptest.NewServer(handlerB)
 	t.Cleanup(serverA.Close)
 	t.Cleanup(serverB.Close)
+	if os.Getenv("OBJECT_STORAGE_DR_BROWSER_SCRIPT") != "" {
+		const bucket = "v3-browser-files"
+		if _, err := a.store.CreateBucket(ctx, a.actor, bucket, metadata.BucketPolicy{Replicas: 1, WriteQuorum: 1, UploadTTL: 3600}); err != nil {
+			t.Fatal(err)
+		}
+		reviewer, err := a.store.IssueCredential(ctx, a.Tenant, bucket, "browser-reviewer", metadata.Admin, time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		runDRBrowser(t, "objects", serverA, a.token, 0,
+			"OBJECT_STORAGE_BROWSER_BUCKET="+bucket, "OBJECT_STORAGE_BROWSER_REVIEWER="+reviewer.Token)
+	}
 	offerA, err := a.store.PrepareReplicationPair(ctx, a.actor, a.Bucket,
 		metadata.ReplicationPairInput{Peer: b.SiteBucket, Role: "primary", Hash: "sha256"})
 	if err != nil {
@@ -148,7 +160,13 @@ func TestMySQLFailoverFrom100AndReverse104WithWriteEpochs(t *testing.T) {
 	if preview.CanPromote || preview.IsolationVerified || preview.ConfirmedReadable != 100 || !slices.Equal(preview.Gap, []uint64{101, 104}) {
 		t.Fatalf("read-only recovery without isolation proof: %+v", preview)
 	}
-	runDRBrowser(t, "standby", serverB, b.token, before.ID)
+	if os.Getenv("OBJECT_STORAGE_DR_BROWSER_SCRIPT") != "" {
+		var pending metadata.RecoveryPoint
+		exchange(serverB, b, http.MethodPost, pathB+"/recovery-points", "", 0,
+			map[string]uint64{"checkpoint_seq": 99}, http.StatusAccepted, &pending)
+		runDRBrowser(t, "standby", serverB, b.token, before.ID,
+			fmt.Sprintf("OBJECT_STORAGE_BROWSER_PENDING_POINT=%d", pending.ID))
+	}
 	exchange(serverB, b, http.MethodPost, pointPath+"/promote", "no-proof", 0,
 		metadata.PromoteInput{Epoch: 1, Isolation: "unverified", Gap: []uint64{101, 104}}, http.StatusConflict, nil)
 	var malformed problem
@@ -256,7 +274,7 @@ func TestMySQLFailoverFrom100AndReverse104WithWriteEpochs(t *testing.T) {
 		promoted.ID, before.ID, promoted.Gap, promoted.ElapsedMS, standbyPoint.Manifest, rule.Acknowledged)
 }
 
-func runDRBrowser(t *testing.T, phase string, server *httptest.Server, token string, point uint64) {
+func runDRBrowser(t *testing.T, phase string, server *httptest.Server, token string, point uint64, extraEnv ...string) {
 	t.Helper()
 	script := os.Getenv("OBJECT_STORAGE_DR_BROWSER_SCRIPT")
 	if script == "" {
@@ -267,6 +285,7 @@ func runDRBrowser(t *testing.T, phase string, server *httptest.Server, token str
 	command := exec.CommandContext(ctx, "node", script, phase)
 	command.Env = append(os.Environ(), "OBJECT_STORAGE_DR_BROWSER_ORIGIN="+server.URL, "OBJECT_STORAGE_DR_BROWSER_TOKEN="+token,
 		fmt.Sprintf("OBJECT_STORAGE_DR_BROWSER_POINT=%d", point))
+	command.Env = append(command.Env, extraEnv...)
 	result, err := command.CombinedOutput()
 	if err != nil {
 		t.Fatalf("workbench %s: %v %s", phase, err, result)

@@ -1,7 +1,126 @@
 const assert = require('node:assert/strict');
 const {createHash} = require('node:crypto');
 const {readFileSync} = require('node:fs');
+const {join} = require('node:path');
 const {chromium} = require(process.env.OBJECT_STORAGE_PLAYWRIGHT_MODULE || 'playwright');
+
+async function useKey(page, control) {
+  await control.waitFor();
+  for (let step = 0; step < 160; step++) {
+    if (await control.evaluate(node => node === document.activeElement)) {
+      await page.keyboard.press('Enter');
+      return;
+    }
+    await page.keyboard.press('Tab');
+  }
+  throw new Error(`Could not reach ${control} using Tab`);
+}
+
+async function capture(page, name) {
+  const evidence = process.env.OBJECT_STORAGE_BROWSER_EVIDENCE;
+  if (evidence) await page.screenshot({path: join(evidence, `${name}.png`)});
+}
+
+async function connect(page, origin, token) {
+  await page.goto(origin, {timeout: 8000});
+  await page.getByLabel('访问令牌').fill(token);
+  await page.getByRole('button', {name: '连接工作台'}).click();
+  await page.locator('#bucket').selectOption(process.env.OBJECT_STORAGE_BROWSER_BUCKET);
+}
+
+async function checkObjects(browser, page, origin, errors) {
+  const key = 'reports/2026/11/' + 'very-long-versioned-object-name-'.repeat(5) + 'file.bin';
+  const content = Buffer.alloc(4 * 1024 * 1024 + 1024, 37);
+  const file = {name: 'fixture.bin', mimeType: 'application/octet-stream', buffer: content};
+  const first = page.waitForResponse(response => /\/parts\/1$/.test(response.url()) && response.request().method() === 'PUT');
+  const parts = [];
+  page.on('request', request => {
+    if (request.method() === 'PUT' && /\/parts\/\d+$/.test(request.url())) parts.push(new URL(request.url()).pathname);
+  });
+  await page.route('**/parts/2', route => route.abort('connectionreset'), {times: 1});
+  await page.getByRole('button', {name: '上传会话'}).click();
+  await page.locator('#object-key').fill(key);
+  await page.locator('#upload-file').setInputFiles(file);
+  await page.locator('#send-upload').press('Enter');
+  assert.equal((await first).ok(), true);
+  await page.locator('#transfer-summary-text').filter({hasText: /可重新核对分片后续传/}).waitFor();
+  const session = (await page.locator('#transfer-summary-text').textContent()).match(/会话 ([0-9a-f]{32})/)[1];
+  await capture(page, 'interrupted-upload-1280');
+
+  await connect(page, origin, process.env.OBJECT_STORAGE_DR_BROWSER_TOKEN);
+  await page.setViewportSize({width: 390, height: 844});
+  await page.getByRole('button', {name: '上传会话'}).click();
+  await page.locator('#upload-id').fill(session);
+  await page.getByRole('button', {name: '打开会话'}).click();
+  await page.getByRole('heading', {name: '继续上传'}).waitFor();
+  assert.match(await page.locator('#upload-info').textContent(), /剩余1(?:\.0)? KiB/);
+  await page.locator('#upload-file').setInputFiles(file);
+  const [completed] = await Promise.all([
+    page.waitForResponse(response => response.url().endsWith(`/uploads/${session}/complete`)),
+    page.locator('#send-upload').click(),
+  ]);
+  assert.equal(completed.ok(), true);
+  const version = await completed.json();
+  assert.equal(version.sha256, createHash('sha256').update(content).digest('hex'));
+  assert.deepEqual(parts, [1, 2, 2].map(number => `/v1/uploads/${session}/parts/${number}`));
+  await capture(page, 'resumed-upload-390');
+  await page.getByRole('button', {name: '查看发布版本'}).waitFor();
+  await page.locator('[data-view="usage"]').click();
+  await page.getByRole('button', {name: '查看发布版本'}).click();
+  await page.locator('#details:modal').waitFor();
+  assert.equal(await page.locator('#detail-heading').textContent(), key);
+  await page.getByRole('button', {name: '本对象的版本'}).click();
+  await page.locator('#version-history [aria-current="true"]').filter({hasText: `#${version.version_id}`}).waitFor();
+  for (const width of [390, 320]) {
+    await page.setViewportSize({width, height: 844});
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  }
+  await page.setViewportSize({width: 1280, height: 900});
+  await page.locator('#object-grid #details[open]:not(:modal)').waitFor();
+  await page.locator('#range-start').fill('1');
+  await page.locator('#range-end').fill('3');
+  const [download] = await Promise.all([
+    page.waitForEvent('download'), page.getByRole('button', {name: '读取这一段'}).click(),
+  ]);
+  assert.deepEqual(readFileSync(await download.path()), content.subarray(1, 4));
+
+  await page.getByRole('button', {name: '归档保护与解除'}).click();
+  assert.equal(await page.locator('#archive-version').inputValue(), String(version.version_id));
+  await page.locator('#archive-reason').fill('独立复核演练');
+  await page.getByRole('button', {name: '保存保护'}).click();
+  await page.locator('#archive-status').getByText('🔒 已冻结', {exact: true}).waitFor();
+  await capture(page, 'frozen-version-1280');
+  await page.locator('#archive-release-reason').fill('已复核历史归档');
+  await page.getByRole('button', {name: '提交复核'}).click();
+  const [selfReview] = await Promise.all([
+    page.waitForResponse(response => response.url().endsWith('/approve')),
+    page.getByRole('button', {name: '确认解除'}).click(),
+  ]);
+  assert.equal(selfReview.status(), 403);
+  await page.getByText(/需由另一张存储桶管理员凭据/).waitFor();
+  assert.equal(await page.locator('#archive-version').inputValue(), String(version.version_id));
+  await capture(page, 'release-denied-1280');
+  await page.setViewportSize({width: 390, height: 844});
+  await capture(page, 'release-denied-390');
+  const reviewer = await browser.newPage({viewport: {width: 390, height: 844}});
+  reviewer.setDefaultTimeout(8000);
+  reviewer.on('pageerror', error => errors.push(error.message));
+  await connect(reviewer, origin, process.env.OBJECT_STORAGE_BROWSER_REVIEWER);
+  await reviewer.getByRole('button', {name: '版本归档'}).click();
+  await reviewer.locator('#archive-version').fill(String(version.version_id));
+  await reviewer.getByRole('button', {name: '查询归档保护'}).click();
+  await reviewer.getByRole('button', {name: '确认解除'}).click();
+  await reviewer.locator('#archive-status').getByText('无有效锁定', {exact: true}).waitFor();
+  await page.getByRole('button', {name: '查询归档保护'}).click();
+  await page.locator('#archive-status').getByText('无有效锁定', {exact: true}).waitFor();
+  await useKey(page, page.getByRole('button', {name: '返回原版本'}));
+  await page.locator('#object-detail').getByText(version.sha256, {exact: true}).waitFor();
+  assert.equal(await page.locator('#detail-heading').textContent(), key);
+  await capture(page, 'returned-to-original-version-390');
+  return {phase: 'objects', chrome_version: browser.version(), upload_session: session, version: version.version_id, sha256: version.sha256,
+    uploaded_part_numbers: parts.map(path => Number(path.split('/').at(-1))), self_review_http: selfReview.status(),
+    reviewed_by_independent_credential: true, desktop_width: 1280, mobile_widths: [390, 320]};
+}
 
 async function run() {
   const phase = process.argv[2];
@@ -14,6 +133,13 @@ async function run() {
     const page = await browser.newPage({acceptDownloads: true, viewport: {width: 1280, height: 900}});
     page.setDefaultTimeout(8000);
     page.on('pageerror', (error) => errors.push(error.message));
+    if (phase === 'objects') {
+      await connect(page, origin, process.env.OBJECT_STORAGE_DR_BROWSER_TOKEN);
+      const result = await checkObjects(browser, page, origin, errors);
+      assert.deepEqual(errors, []);
+      console.log(JSON.stringify(result));
+      return;
+    }
     await page.goto(origin, {timeout: 8000});
     await page.getByLabel('访问令牌').fill(process.env.OBJECT_STORAGE_DR_BROWSER_TOKEN);
     await page.getByRole('button', {name: '连接工作台'}).click();
@@ -28,6 +154,18 @@ async function run() {
     const last = async () => page.locator('#dr-entries tr').last().locator('td').first().textContent();
     const result = {phase, chrome_version: browser.version(), point: Number(expectedPoint)};
     if (phase === 'standby') {
+      const pending = process.env.OBJECT_STORAGE_BROWSER_PENDING_POINT;
+      const catalog = page.locator('#dr-point-rows');
+      const pendingRow = catalog.locator('tr').filter({has: page.getByRole('button', {name: '#' + pending, exact: true})});
+      await pendingRow.getByText('暂无校验', {exact: true}).waitFor();
+      await useKey(page, pendingRow.getByRole('button'));
+      await page.locator('#dr-point-status').getByText('#' + pending, {exact: true}).waitFor();
+      assert.equal(await page.locator('#dr-restore').isVisible(), false);
+      const verified = catalog.getByRole('button', {name: '#' + expectedPoint, exact: true});
+      await useKey(page, verified);
+      await page.locator('#dr-point-status').getByText('#' + expectedPoint, {exact: true}).waitFor();
+      assert.equal(await verified.getAttribute('aria-current'), 'true');
+      assert.match(await page.locator('#dr-point-status').textContent(), /所选站点.*south-one/);
       assert.equal(await count(), 50);
       assert.equal(await first(), '1');
       assert.equal(await last(), '50');
@@ -37,9 +175,24 @@ async function run() {
       assert.equal(await first(), '51');
       assert.equal(await last(), '100');
       await page.locator('#dr-known-high').fill('104');
-      await page.getByRole('button', {name: '预览所选恢复点的切换'}).click();
+      const preview = page.getByRole('button', {name: '预览所选恢复点的切换'});
+      const [previewResponse] = await Promise.all([
+        page.waitForResponse(response => response.url().includes(`/recovery-points/${expectedPoint}/preview`)),
+        useKey(page, preview),
+      ]);
+      assert.equal(previewResponse.status(), 200);
+      const receipt = await previewResponse.json();
+      assert.equal(receipt.point.recovery_point_id, Number(expectedPoint));
+      assert.equal(receipt.point.checkpoint_seq, 100);
+      assert.equal(receipt.rule.local.site_id, 'south-one');
       await page.locator('#dr-preview-result').getByText('只读演练', {exact: true}).waitFor();
       assert.match(await page.locator('#dr-preview-result').textContent(), /101–104/);
+      assert.match(await page.locator('#dr-preview-result').textContent(), /隔离依据尚未核验/);
+      assert.match(await page.locator('#dr-preview-result').textContent(), /north-one.*south-one/);
+      const versionAt = row => row.locator('td').nth(2).textContent();
+      const entries = page.locator('#dr-entries tr');
+      const versionRange = [await versionAt(entries.first()), await versionAt(entries.last())];
+      for (const version of versionRange) assert.match(version, /^#\d+$/);
       assert.equal(await page.getByRole('button', {name: '提升为主站'}).count(), 0);
       const [download] = await Promise.all([
         page.waitForEvent('download'), page.getByRole('button', {name: '下载此页试恢复包'}).click(),
@@ -48,14 +201,31 @@ async function run() {
       assert.match(download.suggestedFilename(), /recovery-\d+-50\.zip/);
       assert.equal(bytes.readUInt32LE(0), 0x04034b50);
       result.local_versions = [1, 100];
-      result.last_page_versions = [51, 100];
+      result.pending_point = Number(pending);
+      result.last_page_source_sequences = [51, 100];
+      result.last_page_version_ids = versionRange.map(version => Number(version.slice(1)));
+      result.selected_site = receipt.rule.local.site_id;
+      result.manifest_sha256 = receipt.point.manifest_hash;
       result.known_source_sequence = 104;
       result.gap_range = [101, 104];
       result.only_read_only_drill = true;
       result.download_bytes = bytes.length;
       result.download_sha256 = createHash('sha256').update(bytes).digest('hex');
+      await capture(page, 'verified-recovery-preview-1280');
       await page.setViewportSize({width: 390, height: 844});
+      await useKey(page, pendingRow.getByRole('button'));
+      await page.locator('#dr-point-status').getByText('#' + pending, {exact: true}).waitFor();
+      await useKey(page, verified);
+      await page.locator('#dr-point-status').getByText('#' + expectedPoint, {exact: true}).waitFor();
+      assert.equal(await verified.getAttribute('aria-current'), 'true');
+      await useKey(page, preview);
+      await page.locator('#dr-preview-result').getByText('只读演练', {exact: true}).waitFor();
+      assert.match(await page.locator('#dr-preview-result').textContent(), /101–104/);
       assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      await capture(page, 'verified-recovery-preview-390');
+      if (process.env.OBJECT_STORAGE_BROWSER_EVIDENCE) {
+        await page.locator('#dr-manifest').screenshot({path: join(process.env.OBJECT_STORAGE_BROWSER_EVIDENCE, 'verified-recovery-versions-390.png')});
+      }
       result.mobile_width = 390;
     } else {
       assert.equal(phase, 'returned');
@@ -69,6 +239,7 @@ async function run() {
       result.exercise_rows = await records.locator('tr').allTextContents();
       result.epoch = 3;
       result.checkpoint = 107;
+      await capture(page, 'failback-report-1280');
     }
     assert.deepEqual(errors, []);
     console.log(JSON.stringify(result));

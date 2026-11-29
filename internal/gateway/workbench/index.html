@@ -54,8 +54,15 @@
           <div><p id="parent-label" class="overline"></p><h1 id="heading"></h1></div>
           <button id="refresh" class="secondary" type="button">刷新</button>
         </header>
+        <section id="transfer-summary" class="transfer-summary" hidden aria-label="最近一次上传">
+          <p id="transfer-summary-text" role="status"></p>
+          <button id="transfer-open-version" class="secondary" type="button" hidden>查看发布版本</button>
+        </section>
 
         <section id="objects" class="view">
+          <div class="buttons breadcrumbs" aria-label="对象路径">
+            <span id="object-location"></span><button id="copy-object-location" class="quiet" type="button">复制路径</button>
+          </div>
           <form id="object-filter" class="toolbar">
             <label>键前缀 <input id="prefix" placeholder="例如 images/" maxlength="1024"></label>
             <label class="check"><input id="history" type="checkbox">包含历史版本</label>
@@ -76,6 +83,7 @@
             <p id="batch-note" class="notice" role="status" hidden></p>
             <ul id="bulk-results" class="results" hidden></ul>
           </details>
+          <div id="object-grid" class="object-grid"><div class="object-list">
           <div class="table-wrap">
             <table>
               <thead><tr><th scope="col">选择</th><th scope="col">对象键</th><th scope="col">版本</th><th scope="col">大小</th><th scope="col">创建时间</th></tr></thead>
@@ -83,6 +91,7 @@
             </table>
           </div>
           <button id="more-objects" class="secondary more" type="button" hidden>下一页</button>
+          </div></div>
         </section>
 
         <section id="uploads" class="view" hidden>
@@ -111,7 +120,7 @@
           </div>
           <div class="table-wrap">
             <table>
-              <thead><tr><th scope="col">对象键</th><th scope="col">状态</th><th scope="col">已确认</th><th scope="col">到期时间</th><th scope="col">操作</th></tr></thead>
+              <thead><tr><th scope="col">对象键</th><th scope="col">状态</th><th scope="col">已确认</th><th scope="col">剩余</th><th scope="col">到期时间</th><th scope="col">操作</th></tr></thead>
               <tbody id="upload-rows"></tbody>
             </table>
           </div>
@@ -134,6 +143,7 @@
           <button id="more-audit" class="secondary more" type="button" hidden>更早的记录</button>
         </section>
         <section id="archive" class="view" hidden>
+          <button id="archive-back" class="secondary" type="button" hidden>返回原版本</button>
           <form id="archive-lookup" class="toolbar">
             <label>对象版本编号 <input id="archive-version" inputmode="numeric" pattern="[1-9][0-9]*" required></label>
             <button type="submit" class="secondary">查询归档保护</button>
@@ -191,6 +201,13 @@
           </details>
           <div id="dr-catalog" class="dr-group" hidden>
             <h2>恢复点目录</h2>
+            <p id="dr-recovery-direction"></p>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th scope="col">恢复点</th><th scope="col">恢复点生成时间</th><th scope="col">确认水位</th><th scope="col">最近校验</th><th scope="col">结果</th></tr></thead>
+                <tbody id="dr-point-rows"></tbody>
+              </table>
+            </div>
             <form id="dr-create-point" class="toolbar" hidden>
               <label>确认水位 <input id="dr-create-checkpoint" type="number" min="0" placeholder="当前水位"></label>
               <label>对象前缀 <input id="dr-create-prefix" maxlength="1024" placeholder="全部版本"></label>
@@ -208,7 +225,7 @@
               </form>
               <div class="table-wrap">
                 <table>
-                  <thead><tr><th scope="col">序号</th><th scope="col">对象键</th><th scope="col">大小</th><th scope="col">核验结果</th></tr></thead>
+                  <thead><tr><th scope="col">序号</th><th scope="col">对象键</th><th scope="col">本站版本</th><th scope="col">大小</th><th scope="col">核验结果</th></tr></thead>
                   <tbody id="dr-entries"></tbody>
                 </table>
               </div>
@@ -267,16 +284,27 @@
     <p id="connect-message" class="notice" role="status" hidden></p>
   </main>
 
-  <dialog id="details">
+  <dialog id="details" aria-labelledby="detail-heading">
     <div class="dialog-header">
-      <h2 id="detail-heading">对象详情</h2>
+      <h2 id="detail-heading" tabindex="-1">对象详情</h2>
       <form method="dialog"><button class="quiet" type="submit">关闭</button></form>
     </div>
     <dl id="object-detail"></dl>
+    <div class="buttons">
+      <button id="copy-object-key" class="quiet" type="button">复制完整键</button>
+      <button id="open-version-archive" class="secondary" type="button" hidden>归档保护与解除</button>
+      <button id="open-version-history" class="secondary" type="button">本对象的版本</button>
+    </div>
+    <ol id="version-history" class="version-history" hidden></ol>
     <div id="download-row" class="buttons" hidden>
       <button id="download" type="button">下载此版本</button>
       <button id="download-report" class="secondary" type="button" hidden>下载副本与用量报告</button>
     </div>
+    <form id="byte-range" class="toolbar" hidden>
+      <label>起始字节<input id="range-start" type="number" min="0" required></label>
+      <label>结束字节<input id="range-end" type="number" min="0" required></label>
+      <button type="submit" class="secondary">读取这一段</button>
+    </form>
     <h3 id="integrity-heading" hidden>副本校验</h3>
     <div id="integrity-table" class="table-wrap" hidden>
       <table>

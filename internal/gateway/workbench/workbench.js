@@ -36,8 +36,11 @@ const state = {
   token: '', bucket: '', buckets: new Map(), view: 'objects', revision: 0,
   objectCursor: '', uploadBefore: 0, auditBefore: 0, selected: new Map(),
   upload: null, transfer: null, detail: null,
+  uploadSummary: null, archiveOrigin: null,
   bulkBusy: false, batchBefore: 0, batchDraft: null, batchKey: '', archive: null,
 };
+const narrowObjects = matchMedia('(max-width: 990px)');
+byID('object-grid').append(byID('details'));
 
 function element(name, content, className) {
   const item = document.createElement(name);
@@ -129,6 +132,7 @@ function action(text, handler, className = 'object-key', notice = 'message') {
 }
 
 async function chooseView(name) {
+  if (name !== 'objects') byID('details').close();
   state.view = name;
   for (const button of document.querySelectorAll('[data-view]')) {
     if (button.dataset.view === name) button.setAttribute('aria-current', 'page');
@@ -138,6 +142,7 @@ async function chooseView(name) {
   byID('heading').textContent = labels[name];
   byID('parent-label').textContent = name === 'usage' ? '当前租户' : state.bucket || '暂无授权的存储桶';
   message('message');
+  showTransferSummary();
   const revision = ++state.revision;
   await loadPage(name, revision, false);
 }
@@ -152,6 +157,7 @@ async function loadPage(name, revision, append) {
 
 async function loadArchive(revision) {
   byID('archive-details').hidden = true;
+  byID('archive-back').hidden = true;
   state.archive = null;
   const version = byID('archive-version').value;
   if (!state.bucket || !/^[1-9][0-9]*$/.test(version)) return;
@@ -163,11 +169,15 @@ async function loadArchive(revision) {
   const releases = lock ? await data(path + '/releases?limit=100') : [];
   if (revision !== state.revision) return;
   const managed = state.buckets.get(state.bucket)?.can_admin === true;
+  const origin = state.archiveOrigin;
+  byID('archive-back').hidden = origin?.bucket !== state.bucket || String(origin.item.version_id) !== version;
   state.archive = {version, path, lock};
   description(byID('archive-status'), [
     ['版本编号', version], ['保护编号', lock?.lock_id ?? '—'],
+    ['保护状态', lock?.frozen_at ? '🔒 已冻结' : lock?.retain_until && new Date(lock.retain_until) > new Date() ? '🔒 保留期内' : '无有效锁定'],
     ['保留至', stamp(lock?.retain_until)], ['冻结于', stamp(lock?.frozen_at)],
     ['冻结依据', lock?.freeze_reason ?? '—'],
+    ['解除权限', '申请人之外的存储桶管理员凭据复核'],
   ]);
   byID('archive-protect').hidden = !managed;
   byID('archive-release').hidden = !managed || !lock?.frozen_at;
@@ -179,9 +189,14 @@ async function loadArchive(revision) {
     if (managed && lock.frozen_at && !receipt.approved_by && receipt.lock_revision === lock.revision) {
       approval = action('确认解除', async () => {
         if (state.archive?.path !== path) return;
-        await data(path + '/releases/' + receipt.release_receipt + '/approve', {
-          method: 'POST', headers: {'Idempotency-Key': 'archive-confirm-' + receipt.release_receipt},
-        });
+        try {
+          await data(path + '/releases/' + receipt.release_receipt + '/approve', {
+            method: 'POST', headers: {'Idempotency-Key': 'archive-confirm-' + receipt.release_receipt},
+          });
+        } catch (error) {
+          if (error.status === 403) throw new Error(`版本 #${version} 仍在冻结。需由另一张存储桶管理员凭据复核此申请。`);
+          throw error;
+        }
         if (state.archive?.path === path) await chooseView('archive');
       }, 'secondary');
     }
@@ -194,6 +209,8 @@ async function loadArchive(revision) {
 async function loadObjects(revision, append) {
   const table = byID('object-rows');
   const history = byID('history').checked;
+  byID('object-location').textContent = state.bucket + '/' + byID('prefix').value;
+  byID('copy-object-location').hidden = !state.bucket;
   if (!append) {
     table.replaceChildren();
     byID('more-objects').hidden = true;
@@ -218,7 +235,7 @@ async function loadObjects(revision, append) {
       else state.selected.delete(item.object_key);
       selection();
     });
-    const key = action(item.object_key, () => openDetails(item));
+    const key = action(item.object_key, () => openDetails(item, key));
     const version = item.kind === 'delete_marker' ? item.revision + ' · 删除标记' : item.pruned_at ? item.revision + ' · 已清理' : item.revision;
     row(table, [box, key, version, size(item.bytes), stamp(item.created_at)]);
   }
@@ -289,22 +306,37 @@ async function withDeleteBatch(action) {
   }
 }
 
-async function openDetails(item) {
-  const detail = {item, version: item.version_id, path: bucketAPI('object', {key: item.object_key, version_id: item.version_id})};
+async function openDetails(item, source = state.detail?.source) {
+  const detail = {item, source, bucket: state.bucket, version: item.version_id,
+    path: bucketAPI('object', {key: item.object_key, version_id: item.version_id})};
   state.detail = detail;
   const active = item.kind === 'object' && !item.pruned_at;
   byID('detail-heading').textContent = item.object_key;
   description(byID('object-detail'), [
-    ['版本 ID', item.version_id], ['版本序号', item.revision], ['大小', size(item.bytes)],
+    ['存储桶', detail.bucket], ['版本 ID', item.version_id], ['版本序号', item.revision], ['大小', size(item.bytes)],
     ['创建时间', stamp(item.created_at)], ['SHA-256', item.sha256 || '—'],
   ]);
   byID('download-row').hidden = !active;
+  byID('open-version-archive').hidden = item.kind !== 'object';
+  byID('version-history').hidden = true;
+  byID('version-history').replaceChildren();
+  byID('byte-range').hidden = !active || item.bytes <= 0;
+  byID('range-start').max = item.bytes - 1;
+  byID('range-start').value = 0;
+  byID('range-end').max = item.bytes - 1;
+  byID('range-end').value = Math.min(item.bytes, MiB) - 1;
   byID('download-report').hidden = !state.buckets.get(state.bucket).can_admin;
   byID('integrity-heading').hidden = !active;
   byID('integrity-table').hidden = !active;
   byID('integrity-rows').replaceChildren();
   message('detail-note');
-  byID('details').showModal();
+  const panel = byID('details');
+  if (!panel.open) {
+    if (narrowObjects.matches) panel.showModal();
+    else panel.show();
+  }
+  byID('detail-heading').focus({preventScroll: true});
+  byID('detail-heading').scrollIntoView({block: 'nearest'});
   if (active) {
     try {
       const result = await data(bucketAPI('integrity', {key: item.object_key, version_id: item.version_id}));
@@ -317,6 +349,30 @@ async function openDetails(item) {
       if (state.detail === detail) message('detail-note', error.message, true);
     }
   }
+}
+
+async function loadObjectVersions(detail, cursor = '') {
+  const page = await data(bucketAPI('objects', {prefix: detail.item.object_key, versions: true, cursor, limit: 30}));
+  if (state.detail !== detail || !byID('details').open) return;
+  const list = byID('version-history');
+  list.querySelector('[data-more-versions]')?.remove();
+  if (!cursor) list.replaceChildren();
+  const matches = page.items.filter(item => item.object_key === detail.item.object_key);
+  for (const item of matches) {
+    const row = element('li');
+    const version = action(`版本 #${item.version_id} · ${stamp(item.created_at)}`, () => openDetails(item, detail.source), 'object-key', 'detail-note');
+    version.setAttribute('aria-current', String(item.version_id === detail.version));
+    row.append(version, element('small', item.sha256 || (item.kind === 'delete_marker' ? '删除标记' : '暂无摘要')));
+    list.append(row);
+  }
+  if (page.next_cursor && matches.length === page.items.length) {
+    const more = element('li');
+    more.dataset.moreVersions = '';
+    more.append(action('加载更早版本', () => loadObjectVersions(detail, page.next_cursor), 'secondary', 'detail-note'));
+    list.append(more);
+  }
+  if (!list.children.length) list.append(element('li', '此对象没有当前可见的版本。'));
+  list.hidden = false;
 }
 
 async function download() {
@@ -346,6 +402,25 @@ function saveDownload(blob, filename) {
   setTimeout(() => URL.revokeObjectURL(local), 30000);
 }
 
+function showTransferSummary() {
+  const summary = state.uploadSummary;
+  const visible = summary?.bucket === state.bucket;
+  byID('transfer-summary').hidden = !visible;
+  byID('transfer-open-version').hidden = !visible || !summary.version;
+  byID('transfer-summary-text').textContent = visible ? summary.text : '';
+}
+
+function uploadProgress(text, version) {
+  state.uploadSummary = {text, version, bucket: state.bucket};
+  message('upload-status', text);
+  showTransferSummary();
+}
+
+function remainingBytes(upload) {
+  if (upload.state === 'published') return '0 B';
+  return upload.planned_bytes === undefined ? '未登记总量' : size(Math.max(0, upload.planned_bytes - upload.uploaded_bytes));
+}
+
 async function loadUploads(revision, append) {
   const table = byID('upload-rows');
   if (!append) {
@@ -354,7 +429,7 @@ async function loadUploads(revision, append) {
     state.uploadBefore = 0;
   }
   if (!state.bucket) {
-    empty(table, 5, '请选择一个存储桶');
+    empty(table, 6, '请选择一个存储桶');
     return;
   }
   const path = bucketAPI('uploads', {limit: 30, before: state.uploadBefore || undefined});
@@ -372,9 +447,12 @@ async function loadUploads(revision, append) {
       }));
     }
     const status = upload.expired ? '已过期' : labels[upload.state];
-    row(table, [upload.object_key, status, size(upload.uploaded_bytes), stamp(upload.expires_at), controls]);
+    const confirmed = upload.state === 'published'
+      ? (upload.planned_bytes === undefined ? '已转入对象版本' : size(upload.planned_bytes))
+      : size(upload.uploaded_bytes);
+    row(table, [upload.object_key, status, confirmed, remainingBytes(upload), stamp(upload.expires_at), controls]);
   }
-  if (!table.childElementCount) empty(table, 5, '暂无上传会话');
+  if (!table.childElementCount) empty(table, 6, '暂无上传会话');
   state.uploadBefore = page.next_before || 0;
   byID('more-uploads').hidden = !state.uploadBefore;
 }
@@ -386,7 +464,7 @@ function showUpload(upload) {
   byID('upload-info').hidden = false;
   description(byID('upload-info'), [
     ['对象键', upload.object_key], ['状态', upload.expired ? '已过期' : labels[upload.state]],
-    ['确认字节', size(upload.uploaded_bytes)], ['会话 ID', upload.upload_id],
+    ['确认字节', size(upload.uploaded_bytes)], ['剩余', remainingBytes(upload)], ['会话 ID', upload.upload_id],
     ['到期时间', stamp(upload.expires_at)], ['发布版本', upload.completed_version_id || '—'],
   ]);
   if (upload.state === 'open' && !upload.expired) {
@@ -424,6 +502,7 @@ async function transfer(file, key) {
   byID('cancel-transfer').hidden = false;
   byID('progress').hidden = false;
   byID('progress').value = 0;
+  uploadProgress(`${key} · 正在读取上传会话`);
   try {
     const upload = state.upload || await data(bucketAPI('uploads'), {method: 'POST', json: {object_key: key, planned_bytes: file.size}, signal});
     if (upload.planned_bytes !== undefined && upload.planned_bytes !== file.size) throw new Error('所选文件大小与会话规划不一致');
@@ -440,6 +519,9 @@ async function transfer(file, key) {
     }
     const parts = [];
     const count = Math.max(1, Math.ceil(file.size / chunk));
+    let confirmedBytes = Array.from(known.values()).reduce((total, part) => total + part.bytes, 0);
+    byID('progress').value = 100 * known.size / count;
+    uploadProgress(`${key} · 已确认 ${known.size} / ${count} 片 · 剩余 ${size(Math.max(0, file.size - confirmedBytes))}`);
     for (let index = 0; index < count; index++) {
       signal.throwIfAborted();
       const part = file.slice(index * chunk, (index + 1) * chunk);
@@ -450,19 +532,25 @@ async function transfer(file, key) {
       if (prior && prior.sha256 !== sha256) {
         throw new Error('第 ' + partNumber + ' 片与会话记录不一致，请选择原文件或新开会话');
       }
-      if (!prior) await data(path + '/parts/' + partNumber, {method: 'PUT', body: part, headers: {'X-Checksum-SHA256': sha256}, signal});
+      if (!prior) {
+        await data(path + '/parts/' + partNumber, {method: 'PUT', body: part, headers: {'X-Checksum-SHA256': sha256}, signal});
+        known.set(partNumber, {sha256, bytes: part.size});
+        confirmedBytes += part.size;
+      }
       parts.push({part_number: partNumber, sha256});
-      byID('progress').value = 100 * partNumber / count;
-      message('upload-status', '已确认 ' + partNumber + ' / ' + count + ' 片');
+      byID('progress').value = 100 * known.size / count;
+      uploadProgress(`${key} · 已确认 ${known.size} / ${count} 片 · 剩余 ${size(Math.max(0, file.size - confirmedBytes))}`);
     }
-    message('upload-status', '正在核对副本并发布版本');
+    uploadProgress(`${key} · 正在核对副本并发布版本`);
     const version = await data(path + '/complete', {method: 'POST', json: {parts}, signal});
-    message('upload-status', '已发布版本 ' + version.version_id + ' · ' + version.sha256);
+    uploadProgress(`${key} · 已发布版本 #${version.version_id} · SHA-256 ${version.sha256}`, version);
     resetUpload();
     if (state.view === 'uploads') await chooseView('uploads');
   } catch (error) {
-    if (!signal.aborted) throw error;
-    message('upload-status', '传输已暂停。刷新会话后可以继续上传。');
+    const session = state.upload?.upload_id;
+    const reason = signal.aborted ? '传输已暂停' : error.message;
+    uploadProgress(session ? `${key} · ${reason} · 会话 ${session} 可重新核对分片后续传` : `${key} · ${reason}`);
+    if (!signal.aborted) message('upload-status', byID('transfer-summary-text').textContent, true);
   } finally {
     state.transfer = null;
     byID('send-upload').disabled = false;
@@ -548,6 +636,8 @@ listen('logout', 'click', () => {
 });
 listen('bucket', 'change', () => {
   state.bucket = byID('bucket').value;
+  byID('details').close();
+  state.archiveOrigin = null;
   byID('archive-lookup').reset();
   byID('archive-protect').reset();
   byID('archive-release').reset();
@@ -567,6 +657,12 @@ listen('refresh', 'click', async () => {
 listen('archive-lookup', 'submit', (event) => {
   event.preventDefault();
   return chooseView('archive');
+});
+listen('archive-back', 'click', async () => {
+  const origin = state.archiveOrigin;
+  if (origin?.bucket !== state.bucket) return;
+  await chooseView('objects');
+  if (state.view === 'objects' && state.bucket === origin.bucket) await openDetails(origin.item);
 });
 listen('archive-protect', 'submit', async (event) => {
   event.preventDefault();
@@ -638,6 +734,10 @@ listen('object-filter', 'submit', (event) => {
   event.preventDefault();
   return chooseView('objects');
 });
+listen('copy-object-location', 'click', async () => {
+  await navigator.clipboard.writeText(byID('object-location').textContent);
+  message('message', '已复制存储桶与前缀');
+});
 for (const [id, view] of [['more-objects', 'objects'], ['more-uploads', 'uploads'], ['more-audit', 'usage']]) {
   listen(id, 'click', async () => {
     byID(id).disabled = true;
@@ -704,6 +804,55 @@ listen('batch-execute', 'click', () => withDeleteBatch(async () => {
   if (state.view === 'objects') await chooseView('objects');
 }), 'batch-note');
 listen('download', 'click', download, 'detail-note');
+listen('copy-object-key', 'click', async () => {
+  if (!state.detail) return;
+  await navigator.clipboard.writeText(state.detail.item.object_key);
+  message('detail-note', '已复制完整对象键');
+}, 'detail-note');
+listen('open-version-history', 'click', () => loadObjectVersions(state.detail), 'detail-note');
+listen('open-version-archive', 'click', async () => {
+  if (!state.detail) return;
+  state.archiveOrigin = state.detail;
+  byID('archive-version').value = state.detail.version;
+  await chooseView('archive');
+  if (state.view === 'archive') byID('archive-back').focus();
+});
+listen('byte-range', 'submit', async (event) => {
+  event.preventDefault();
+  const detail = state.detail;
+  if (!detail) return;
+  const start = byID('range-start').valueAsNumber;
+  const end = byID('range-end').valueAsNumber;
+  if (end < start || end - start + 1 > 64 * MiB) throw new Error('请选择有效起止字节，单次最多读取 64 MiB。');
+  const response = await request(detail.path, {headers: {Range: `bytes=${start}-${end}`}});
+  if (response.status !== 206 || response.headers.get('Content-Range') !== `bytes ${start}-${end}/${detail.item.bytes}`) {
+    throw new Error('服务端未返回所请求的字节范围。');
+  }
+  const bytes = await response.blob();
+  if (state.detail !== detail) return;
+  saveDownload(bytes, `version-${detail.version}-bytes-${start}-${end}.bin`);
+  message('detail-note', `所选版本 #${detail.version} 已返回字节 ${start}–${end}`);
+}, 'detail-note');
+listen('details', 'close', () => {
+  if (byID('details').open) return;
+  const source = state.detail?.source;
+  state.detail = null;
+  if (state.view === 'objects' && source?.isConnected) source.focus();
+});
+narrowObjects.addEventListener('change', () => {
+  const dialog = byID('details');
+  if (!dialog.open) return;
+  dialog.close();
+  if (narrowObjects.matches) dialog.showModal();
+  else dialog.show();
+  byID('detail-heading').focus({preventScroll: true});
+});
+listen('transfer-open-version', 'click', async () => {
+  const summary = state.uploadSummary;
+  if (summary?.bucket !== state.bucket || !summary.version) return;
+  await chooseView('objects');
+  if (state.view === 'objects' && state.bucket === summary.bucket) await openDetails(summary.version);
+});
 listen('download-report', 'click', async () => {
   const detail = state.detail;
   if (!detail) return;
