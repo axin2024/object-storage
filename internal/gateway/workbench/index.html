@@ -292,12 +292,14 @@
     <dl id="object-detail"></dl>
     <div class="buttons">
       <button id="copy-object-key" class="quiet" type="button">复制完整键</button>
+      <button id="copy-version-path" class="quiet" type="button">复制对象路径</button>
       <button id="open-version-archive" class="secondary" type="button" hidden>归档保护与解除</button>
       <button id="open-version-history" class="secondary" type="button">本对象的版本</button>
     </div>
     <ol id="version-history" class="version-history" hidden></ol>
     <div id="download-row" class="buttons" hidden>
       <button id="download" type="button">下载此版本</button>
+      <button id="show-replicas" class="secondary" type="button" aria-expanded="false" aria-controls="replica-details" hidden>查看副本位置</button>
       <button id="download-report" class="secondary" type="button" hidden>下载副本与用量报告</button>
     </div>
     <form id="byte-range" class="toolbar" hidden>
@@ -312,6 +314,15 @@
         <tbody id="integrity-rows"></tbody>
       </table>
     </div>
+    <section id="replica-details" hidden aria-labelledby="replica-heading">
+      <h3 id="replica-heading" tabindex="-1">副本位置</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">分片</th><th scope="col">节点</th><th scope="col">节点状态</th><th scope="col">副本状态</th><th scope="col">核对时间</th></tr></thead>
+          <tbody id="replica-rows"></tbody>
+        </table>
+      </div>
+    </section>
     <p id="detail-note" class="notice" role="status" hidden></p>
   </dialog>
 </body>

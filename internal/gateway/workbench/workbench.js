@@ -16,6 +16,8 @@ const labels = {
   recovery_point_created: '生成恢复点', recovery_point_verified: '核验恢复点',
   failover_fence: '隔离写端', failover_promote: '提升主站', failover_rejoin: '备站重新接入',
 };
+const nodeLabels = {active: '运行中', draining: '排空中', offline: '离线'};
+const replicaLabels = {healthy: '已核验', pending: '待同步', writing: '写入中', corrupt: '损坏', unreachable: '不可达'};
 const problems = {
   UNAUTHORIZED: '访问令牌无效或已过期', FORBIDDEN: '当前令牌没有此操作的权限', NOT_FOUND: '资源不存在或不在授权范围内',
   REPLICA_QUORUM_UNAVAILABLE: '验证通过的副本数量未达到写入门槛', MISSING_PARTS: '有分片尚未确认',
@@ -325,7 +327,12 @@ async function openDetails(item, source = state.detail?.source) {
   byID('range-start').value = 0;
   byID('range-end').max = item.bytes - 1;
   byID('range-end').value = Math.min(item.bytes, MiB) - 1;
-  byID('download-report').hidden = !state.buckets.get(state.bucket).can_admin;
+  const canInspectReplicas = active && state.buckets.get(state.bucket).can_admin;
+  byID('download-report').hidden = !canInspectReplicas;
+  byID('show-replicas').hidden = !canInspectReplicas;
+  byID('show-replicas').setAttribute('aria-expanded', 'false');
+  byID('replica-details').hidden = true;
+  byID('replica-rows').replaceChildren();
   byID('integrity-heading').hidden = !active;
   byID('integrity-table').hidden = !active;
   byID('integrity-rows').replaceChildren();
@@ -809,6 +816,12 @@ listen('copy-object-key', 'click', async () => {
   await navigator.clipboard.writeText(state.detail.item.object_key);
   message('detail-note', '已复制完整对象键');
 }, 'detail-note');
+listen('copy-version-path', 'click', async () => {
+  const detail = state.detail;
+  if (!detail) return;
+  await navigator.clipboard.writeText(`${detail.bucket}/${detail.item.object_key}`);
+  if (state.detail === detail) message('detail-note', '已复制存储桶和对象路径');
+}, 'detail-note');
 listen('open-version-history', 'click', () => loadObjectVersions(state.detail), 'detail-note');
 listen('open-version-archive', 'click', async () => {
   if (!state.detail) return;
@@ -853,6 +866,41 @@ listen('transfer-open-version', 'click', async () => {
   await chooseView('objects');
   if (state.view === 'objects' && state.bucket === summary.bucket) await openDetails(summary.version);
 });
+listen('show-replicas', 'click', async () => {
+  const detail = state.detail;
+  if (!detail || detail.loadingReplicas) return;
+  const toggle = byID('show-replicas');
+  const section = byID('replica-details');
+  if (!section.hidden) {
+    section.hidden = true;
+    toggle.setAttribute('aria-expanded', 'false');
+    return;
+  }
+  detail.loadingReplicas = true;
+  let report;
+  try {
+    report = await data(bucketAPI('object-report.json', {key: detail.item.object_key, version_id: detail.version}));
+  } catch (error) {
+    if (state.detail === detail) throw error;
+    return;
+  } finally {
+    detail.loadingReplicas = false;
+  }
+  if (state.detail !== detail || !byID('details').open) return;
+  const rows = byID('replica-rows');
+  rows.replaceChildren();
+  for (const part of report.parts) {
+    for (const replica of part.replicas) {
+      row(rows, [part.part_number, replica.node, nodeLabels[replica.node_state] || replica.node_state,
+        replicaLabels[replica.replica_state] || replica.replica_state, stamp(replica.checked_at)]);
+    }
+    if (!part.replicas.length) row(rows, [part.part_number, '暂无登记副本', '—', '—', '—']);
+  }
+  if (!rows.childElementCount) empty(rows, 5, '此版本没有数据分片');
+  section.hidden = false;
+  toggle.setAttribute('aria-expanded', 'true');
+  byID('replica-heading').focus();
+}, 'detail-note');
 listen('download-report', 'click', async () => {
   const detail = state.detail;
   if (!detail) return;

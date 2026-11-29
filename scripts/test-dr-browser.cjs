@@ -119,6 +119,36 @@ async function checkObjects(browser, page, origin, errors) {
   }
   await page.setViewportSize({width: 1280, height: 900});
   await page.locator('#object-grid #details[open]:not(:modal)').waitFor();
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], {origin});
+  await useKey(page, page.locator('#copy-version-path'));
+  await page.locator('#detail-note').filter({hasText: '已复制存储桶和对象路径'}).waitFor();
+  const fullPath = process.env.OBJECT_STORAGE_BROWSER_BUCKET + '/' + key;
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), fullPath);
+  const [report] = await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname.endsWith('/object-report.json')),
+    useKey(page, page.locator('#show-replicas')),
+  ]);
+  assert.equal(report.status(), 200);
+  const replicas = await report.json();
+  assert.equal(replicas.version.version_id, version.version_id);
+  assert.equal(replicas.parts.length, 2);
+  const replicaRows = page.locator('#replica-rows tr');
+  await replicaRows.nth(1).waitFor();
+  assert.deepEqual(await replicaRows.locator('td:nth-child(2)').allTextContents(), replicas.parts.map(part => part.replicas[0].node));
+  assert.deepEqual(await replicaRows.locator('td:nth-child(4)').allTextContents(), ['已核验', '已核验']);
+  assert.equal(await page.locator('#replica-heading').evaluate(node => node === document.activeElement), true);
+  await capture(page, 'verified-replica-positions-1280');
+  const reader = await browser.newPage({viewport: {width: 390, height: 844}});
+  try {
+    await connect(reader, origin, process.env.OBJECT_STORAGE_BROWSER_READER);
+    await useKey(reader, reader.locator('#object-rows button.object-key'));
+    await reader.locator('#integrity-rows tr').first().waitFor();
+    assert.equal(await reader.locator('#show-replicas').isVisible(), false);
+    const denied = await reader.request.get(report.url(), {headers: {Authorization: `Bearer ${process.env.OBJECT_STORAGE_BROWSER_READER}`}});
+    assert.equal(denied.status(), 403);
+  } finally {
+    await reader.context().close();
+  }
   await page.locator('#range-start').fill('1');
   await page.locator('#range-end').fill('3');
   const [download] = await Promise.all([
@@ -160,9 +190,16 @@ async function checkObjects(browser, page, origin, errors) {
   assert.equal(await page.locator('#detail-heading').textContent(), key);
   await capture(page, 'returned-to-original-version-390');
   await checkPublicGates(browser, page, origin, process.env.OBJECT_STORAGE_DR_BROWSER_TOKEN, version);
+  if (await page.locator('#details:modal').isVisible()) await page.keyboard.press('Escape');
+  await page.getByRole('button', {name: '容量与审计'}).click();
+  await page.locator('#quota-form:not([hidden])').waitFor();
+  assert.ok(Number(await page.locator('#quota-bytes').inputValue()) > content.length);
+  await page.locator('#audit-rows tr').filter({hasText: key}).filter({hasText: '发布对象'}).first().waitFor();
   return {phase: 'objects', chrome_version: browser.version(), upload_session: session, version: version.version_id, sha256: version.sha256,
     uploaded_part_numbers: parts.map(path => Number(path.split('/').at(-1))), self_review_http: selfReview.status(),
-    reviewed_by_independent_credential: true, desktop_width: 1280, mobile_widths: [390, 320]};
+    reviewed_by_independent_credential: true, replica_nodes: replicas.parts.map(part => part.replicas[0].node),
+    reader_report_http: 403, copied_path_verified: true, usage_publish_audit_verified: true,
+    desktop_width: 1280, mobile_widths: [390, 320]};
 }
 
 async function run() {

@@ -46,8 +46,13 @@ func TestMySQLFailoverFrom100AndReverse104WithWriteEpochs(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		reader, err := a.store.IssueCredential(ctx, a.Tenant, bucket, "browser-reader", metadata.Read, time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
 		runDRBrowser(t, "objects", serverA, a.token, 0,
-			"OBJECT_STORAGE_BROWSER_BUCKET="+bucket, "OBJECT_STORAGE_BROWSER_REVIEWER="+reviewer.Token)
+			"OBJECT_STORAGE_BROWSER_BUCKET="+bucket, "OBJECT_STORAGE_BROWSER_REVIEWER="+reviewer.Token,
+			"OBJECT_STORAGE_BROWSER_READER="+reader.Token)
 	}
 	offerA, err := a.store.PrepareReplicationPair(ctx, a.actor, a.Bucket,
 		metadata.ReplicationPairInput{Peer: b.SiteBucket, Role: "primary", Hash: "sha256"})
