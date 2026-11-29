@@ -206,10 +206,25 @@ async function checkObjects(browser, page, origin, errors) {
   await page.locator('#quota-form:not([hidden])').waitFor();
   assert.ok(Number(await page.locator('#quota-bytes').inputValue()) > content.length);
   await page.locator('#audit-rows tr').filter({hasText: key}).filter({hasText: '发布对象'}).first().waitFor();
+  const nextContent = Buffer.from('revised report fixture');
+  await page.getByRole('button', {name: '上传会话'}).click();
+  await page.locator('#object-key').fill(key);
+  await page.locator('#upload-file').setInputFiles({...file, buffer: nextContent});
+  const [nextCompleted] = await Promise.all([
+    page.waitForResponse(response => /\/uploads\/[^/]+\/complete$/.test(response.url())),
+    useKey(page, page.locator('#send-upload')),
+  ]);
+  assert.equal(nextCompleted.ok(), true);
+  const replacement = await nextCompleted.json();
+  assert.equal(replacement.object_key, key);
+  assert.notEqual(replacement.version_id, version.version_id);
+  assert.equal(replacement.sha256, createHash('sha256').update(nextContent).digest('hex'));
+  assert.ok(Date.parse(replacement.created_at) > Date.parse(version.created_at));
+  await page.getByRole('button', {name: '查看发布版本'}).waitFor();
   const bucket = process.env.OBJECT_STORAGE_BROWSER_BUCKET;
   const versionPath = new URL(`/v1/buckets/${bucket}/object`, origin);
   versionPath.searchParams.set('key', key);
-  versionPath.searchParams.set('expected_version', version.version_id);
+  versionPath.searchParams.set('expected_version', replacement.version_id);
   const deleted = await page.request.delete(versionPath.href, {
     headers: {Authorization: `Bearer ${process.env.OBJECT_STORAGE_DR_BROWSER_TOKEN}`},
   });
@@ -226,7 +241,16 @@ async function checkObjects(browser, page, origin, errors) {
   await useKey(page, page.getByRole('button', {name: '本对象的版本'}));
   const timeline = page.locator('#version-history');
   await timeline.getByText('删除标记', {exact: true}).waitFor();
-  await timeline.getByText(`数据版本 · ${version.sha256}`, {exact: true}).waitFor();
+  const displayedVersions = [];
+  for (const item of [marker, replacement, version]) {
+    const date = await page.evaluate(value => new Date(value).toLocaleString('zh-CN', {hour12: false}), item.created_at);
+    const label = `版本 #${item.version_id} · ${date}`;
+    const row = timeline.getByRole('listitem').filter({has: page.getByRole('button', {name: label, exact: true})});
+    const summary = item.kind === 'delete_marker' ? '删除标记' : `数据版本 · ${item.sha256}`;
+    await row.getByText(summary, {exact: true}).waitFor();
+    displayedVersions.push({label, created_at: item.created_at, summary});
+  }
+  assert.deepEqual(await timeline.getByRole('button').allTextContents(), displayedVersions.map(item => item.label));
   await capture(page, 'retained-version-and-delete-marker-390');
   await useKey(page, timeline.getByRole('button', {name: new RegExp(`^版本 #${version.version_id} ·`)}));
   await page.locator('#object-detail').getByText(version.sha256, {exact: true}).waitFor();
@@ -235,10 +259,12 @@ async function checkObjects(browser, page, origin, errors) {
   ]);
   assert.equal(createHash('sha256').update(readFileSync(await originalDownload.path())).digest('hex'), version.sha256);
   return {phase: 'objects', chrome_version: browser.version(), upload_session: session, version: version.version_id, sha256: version.sha256,
-    uploaded_part_numbers: parts.map(path => Number(path.split('/').at(-1))), self_review_http: selfReview.status(),
+    uploaded_part_numbers: parts.filter(path => path.includes(`/${session}/`)).map(path => Number(path.split('/').at(-1))),
+    self_review_http: selfReview.status(),
     reviewed_by_independent_credential: true, replica_nodes: replicas.parts.map(part => part.replicas[0].node),
     reader_report_http: 403, copied_path_verified: true, usage_publish_audit_verified: true,
     retained_until: protection.retain_until, delete_marker: marker.version_id, original_readable_from_history: true,
+    displayed_versions: displayedVersions,
     desktop_width: 1280, mobile_widths: [390, 320]};
 }
 
