@@ -13,6 +13,7 @@ import (
 
 type replicaStage struct {
 	Manifest ReplicaManifest
+	epoch    uint64
 	digest   []byte
 	reserved int64
 	verified *time.Time
@@ -29,9 +30,9 @@ type ReplicaBlockStage struct {
 func readReplicaStage(ctx context.Context, tx *sql.Tx, request ReplicaRequest) (replicaStage, error) {
 	var stage replicaStage
 	var manifest []byte
-	err := tx.QueryRowContext(ctx, `SELECT entry,entry_digest,reserved_bytes,validated_at,published_version_id
+	err := tx.QueryRowContext(ctx, `SELECT entry,write_epoch,entry_digest,reserved_bytes,validated_at,published_version_id
 		FROM storage_replication_stages WHERE pair_id=UNHEX(?) AND source_seq=?`, request.Pair, request.Sequence).
-		Scan(&manifest, &stage.digest, &stage.reserved, &stage.verified, &stage.version)
+		Scan(&manifest, &stage.epoch, &stage.digest, &stage.reserved, &stage.verified, &stage.version)
 	if err != nil {
 		return stage, lookupError("read staged replica", err)
 	}
@@ -94,30 +95,36 @@ func replicaReceipt(ctx context.Context, tx *sql.Tx, signer siteSigner, rule Rep
 		out.LocalVersion = *stage.version
 		return out, nil
 	}
+	out.Missing, err = missingReplicaParts(ctx, tx, rule.ID, stage)
+	return out, err
+}
+
+func missingReplicaParts(ctx context.Context, tx *sql.Tx, pair string, stage replicaStage) ([]int, error) {
+	missing := []int{}
 	if len(stage.Manifest.Parts) == 0 {
-		return out, nil
+		return missing, nil
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT part_number FROM storage_replication_stage_parts
-		WHERE pair_id=UNHEX(?) AND source_seq=? AND confirmed_at IS NOT NULL ORDER BY part_number`, rule.ID, out.Sequence)
+		WHERE pair_id=UNHEX(?) AND source_seq=? AND confirmed_at IS NOT NULL ORDER BY part_number`, pair, stage.Manifest.Sequence)
 	if err != nil {
-		return out, err
+		return missing, err
 	}
 	defer rows.Close()
 	number := 1
 	for rows.Next() {
 		var have int
 		if err := rows.Scan(&have); err != nil {
-			return out, err
+			return missing, err
 		}
 		for ; number < have; number++ {
-			out.Missing = append(out.Missing, number)
+			missing = append(missing, number)
 		}
 		number++
 	}
 	for ; number <= len(stage.Manifest.Parts); number++ {
-		out.Missing = append(out.Missing, number)
+		missing = append(missing, number)
 	}
-	return out, rows.Err()
+	return missing, rows.Err()
 }
 
 func (s *Store) StageReplicaPart(ctx context.Context, request ReplicaRequest, size int64) (ReplicaBlockStage, error) {

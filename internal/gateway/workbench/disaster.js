@@ -1,11 +1,13 @@
 'use strict';
 
-const dr = {site: null, rule: null, page: null, pointID: '', after: 0, preview: null, retries: new Map()};
+const dr = {site: null, rule: null, page: null, pointID: '', after: 0, preview: null, retries: new Map(),
+  queueAfter: 0, queueRequest: 0, queueEntry: null, nextSequence: null};
 const drRole = {primary: '主站', standby: '备站', isolated: '已隔离'};
 const drState = {waiting: '待配对', copying: '追赶中', caught_up: '已追平', lagging: '复制滞后', standby: '备站可读', isolated: '已隔离'};
 const drCheck = {verified: '已核验', incomplete: '无法完整恢复', pending: '待核验', delete_marker: '删除标记',
   pruned: '内容已回收', damaged: '校验失败'};
 const drEvent = {fence: '隔离写端', promote: '提升主站', rejoin: '备站重新接入'};
+const drQueueState = {pending: '待发送', receiving: '接收中', validated: '已核验，等待顺序提交'};
 
 function siteLabel(site) {
   return site ? `${site.site_id} · ${site.tenant}/${site.bucket}` : '—';
@@ -60,6 +62,8 @@ function resetDisaster() {
   byID('dr-ticket').value = '';
   byID('dr-ticket-panel').hidden = true;
   discardPreview();
+  byID('dr-queue').hidden = true;
+  byID('dr-queue-detail').hidden = true;
 }
 
 async function optionalDR(path) {
@@ -79,6 +83,14 @@ async function loadDisaster(revision) {
   dr.rule = rule;
   const admin = state.buckets.get(state.bucket)?.can_admin;
   const ready = Boolean(rule?.paired_at);
+  dr.nextSequence = progress?.next_seq;
+  dr.queueEntry = null;
+  dr.queueAfter = 0;
+  dr.queueRequest++;
+  byID('dr-queue').hidden = !ready || rule.role === 'isolated';
+  byID('dr-queue-detail').hidden = true;
+  byID('dr-queue-rows').replaceChildren();
+  byID('dr-queue-more').hidden = true;
   description(byID('dr-status'), [
     ['本站', site ? site.site_id + ' · ' + site.region : '尚未初始化'],
     ['签名公钥', site?.public_key || '—'], ['复制状态', drState[progress?.state] || '待配对'],
@@ -100,8 +112,6 @@ async function loadDisaster(revision) {
     updateOfferContext();
     if (rule) pairingContext('dr-confirm-context', rule.local, rule.peer, rule.role, rule.rule_rev);
   }
-  byID('dr-retry').hidden = !admin || !ready || rule.role !== 'primary' || !progress.next_seq;
-  if (progress?.next_seq) byID('dr-retry-seq').value = progress.next_seq;
   byID('dr-catalog').hidden = !ready;
   byID('dr-create-point').hidden = !admin;
   byID('dr-switch').hidden = !ready;
@@ -111,7 +121,7 @@ async function loadDisaster(revision) {
   byID('dr-exercises').hidden = !ready;
   if (!ready) return;
   const [points, reports] = await Promise.all([data(bucketAPI('recovery-points', {limit: 100})),
-    data(bucketAPI('replication/exercises', {limit: 100}))]);
+    data(bucketAPI('replication/exercises', {limit: 100})), byID('dr-queue').hidden ? null : loadReplicationQueue(revision)]);
   if (revision !== state.revision) return;
   const choices = byID('dr-point');
   choices.replaceChildren(...points.map(point => new Option(
@@ -145,6 +155,48 @@ async function loadDisaster(revision) {
     dr.pointID = '';
     byID('dr-manifest').hidden = true;
   }
+}
+
+async function loadReplicationQueue(revision = state.revision, append = false) {
+  const result = await data(bucketAPI('replication/queue', {after: dr.queueAfter || undefined}));
+  if (revision !== state.revision) return;
+  const rows = byID('dr-queue-rows');
+  const previous = rows.rows.length;
+  for (const item of result.entries) {
+    const control = action(`#${item.source_seq}`, () => showReplicationQueueEntry(item, control));
+    control.dataset.sequence = item.source_seq;
+    row(rows, [control, item.object_key, stamp(item.queued_at), drQueueState[item.state]]);
+  }
+  if (!rows.rows.length) empty(rows, 4, '暂无待复制版本');
+  dr.queueAfter = result.next_after;
+  byID('dr-queue-more').hidden = !dr.queueAfter;
+  if (append) (rows.rows[previous]?.querySelector('button') || byID('dr-queue-title')).focus();
+}
+
+async function showReplicationQueueEntry(item, control) {
+  const revision = state.revision;
+  const request = ++dr.queueRequest;
+  const standby = dr.rule.role === 'standby';
+  const verification = standby ? await optionalDR(bucketAPI(`replication/queue/${item.source_seq}`)) : null;
+  if (revision !== state.revision || request !== dr.queueRequest) return;
+  for (const button of byID('dr-queue-rows').querySelectorAll('button')) button.removeAttribute('aria-current');
+  control.setAttribute('aria-current', 'true');
+  dr.queueEntry = item;
+  const title = byID('dr-queue-version');
+  title.textContent = `源版本 #${item.source_seq}`;
+  let missing = '请在备站查询接收结果';
+  if (standby) missing = verification ? '无' : '版本已离开当前队列，请刷新';
+  if (verification?.missing_parts.length) {
+    missing = verification.missing_parts.map((part, index) => `#${part} · ${verification.missing_hashes[index]}`).join('\n');
+  }
+  const order = !standby && dr.nextSequence && dr.nextSequence !== item.source_seq ? ` · 等待 #${dr.nextSequence}` : '';
+  description(byID('dr-queue-facts'), [
+    ['对象键', item.object_key], ['类型', item.kind === 'delete_marker' ? '删除标记' : '对象'],
+    ['SHA-256', item.sha256 || '—'], ['状态', drQueueState[item.state] + order], ['缺失分片', missing],
+  ]);
+  byID('dr-retry').hidden = standby || !state.buckets.get(state.bucket)?.can_admin || dr.nextSequence !== item.source_seq;
+  byID('dr-queue-detail').hidden = false;
+  title.focus();
 }
 
 function drTicket(label, ticket) {
@@ -230,8 +282,16 @@ submitDR('dr-confirm', async () => {
   await reloadDR();
 });
 submitDR('dr-retry', async () => {
-  await drSubmit(bucketAPI('replication/retry'), {source_seq: byID('dr-retry-seq').valueAsNumber});
+  const sequence = dr.queueEntry?.source_seq;
+  if (!sequence || sequence !== dr.nextSequence) return;
+  await drSubmit(bucketAPI('replication/retry'), {source_seq: sequence});
   await reloadDR();
+  if (state.view === 'disaster') byID('dr-queue-title').focus();
+});
+listen('dr-queue-more', 'click', async () => {
+  const more = byID('dr-queue-more');
+  more.disabled = true;
+  try { await loadReplicationQueue(state.revision, true); } finally { more.disabled = false; }
 });
 submitDR('dr-create-point', async () => {
   const checkpoint = byID('dr-create-checkpoint').valueAsNumber;

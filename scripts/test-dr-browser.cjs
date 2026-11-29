@@ -421,6 +421,58 @@ async function checkPairing(browser, primaryOrigin, errors) {
   return {direction, widths: [1440, 390], rejected_own_ticket_http: wrongIssuer.status(), paired};
 }
 
+async function checkReplicationQueue(browser, origin, errors) {
+  const env = process.env;
+  const primary = await browser.newPage({viewport: {width: 1280, height: 900}});
+  const standby = await browser.newPage({viewport: {width: 390, height: 844}});
+  for (const page of [primary, standby]) {
+    page.setDefaultTimeout(8000);
+    page.on('pageerror', error => errors.push(error.message));
+  }
+  await connect(primary, origin, env.OBJECT_STORAGE_DR_BROWSER_TOKEN, env.OBJECT_STORAGE_BROWSER_BUCKET);
+  await connect(standby, env.OBJECT_STORAGE_BROWSER_PEER_ORIGIN, env.OBJECT_STORAGE_BROWSER_PEER_TOKEN, env.OBJECT_STORAGE_BROWSER_PEER_BUCKET);
+  const queue = page => page.locator('#dr-queue');
+  const sequence = (page, seq) => queue(page).getByRole('button', {name: `#${seq}`, exact: true});
+  for (const page of [primary, standby]) {
+    await page.getByRole('button', {name: '跨站容灾'}).click();
+    await sequence(page, 2).waitFor();
+    assert.deepEqual(await queue(page).locator('tbody button').allTextContents(), ['#1', '#2']);
+    await page.locator('#dr-status').getByText('最早待复制', {exact: true}).locator('xpath=following-sibling::dd[1]').filter({hasText: /^1$/}).waitFor();
+  }
+  const version = page => page.locator('#dr-queue-facts');
+  await useKey(standby, sequence(standby, 2));
+  await version(standby).getByText('删除标记', {exact: true}).waitFor();
+  await version(standby).getByText('已核验，等待顺序提交', {exact: true}).waitFor();
+  await version(standby).getByText('无', {exact: true}).waitFor();
+  await sequence(standby, 1).press('Enter');
+  await version(standby).getByText(`#8 · ${env.OBJECT_STORAGE_BROWSER_MISSING_SHA256}`, {exact: true}).waitFor();
+  await version(standby).getByText(env.OBJECT_STORAGE_BROWSER_QUEUE_SHA256, {exact: true}).waitFor();
+  assert.equal(await standby.locator('#dr-queue-version').evaluate(node => node === document.activeElement), true);
+  assert.equal(await standby.evaluate(() => document.documentElement.scrollWidth), 390);
+  await capture(standby, 'queued-version-missing-part-390');
+  const crossSite = await standby.request.get(`${env.OBJECT_STORAGE_BROWSER_PEER_ORIGIN}/v1/buckets/${env.OBJECT_STORAGE_BROWSER_PEER_BUCKET}/replication/queue/1`, {
+    headers: {Authorization: `Bearer ${env.OBJECT_STORAGE_DR_BROWSER_TOKEN}`},
+  });
+  assert.equal(crossSite.status(), 401);
+  await useKey(primary, sequence(primary, 2));
+  await version(primary).getByText('待发送 · 等待 #1', {exact: true}).waitFor();
+  const retry = primary.getByRole('button', {name: '重试该版本', exact: true});
+  assert.equal(await retry.isVisible(), false);
+  await sequence(primary, 1).press('Enter');
+  await version(primary).getByText(env.OBJECT_STORAGE_BROWSER_QUEUE_KEY, {exact: true}).waitFor();
+  await version(primary).getByText(env.OBJECT_STORAGE_BROWSER_QUEUE_SHA256, {exact: true}).waitFor();
+  await capture(primary, 'queued-version-retry-1280');
+  const submitted = primary.waitForResponse(response => response.url().endsWith('/replication/retry') && response.request().method() === 'POST');
+  await useKey(primary, retry);
+  const response = await submitted;
+  assert.equal(response.status(), 200);
+  assert.deepEqual(response.request().postDataJSON(), {source_seq: 1});
+  await queue(primary).getByText('暂无待复制版本', {exact: true}).waitFor();
+  await primary.locator('#dr-status').getByText('复制处理水位', {exact: true}).locator('xpath=following-sibling::dd[1]').filter({hasText: /^2$/}).waitFor();
+  return {widths: [1280, 390], queue: [1, 2], retried: 1, checkpoint: 2, missing_part: 8,
+    missing_sha256: env.OBJECT_STORAGE_BROWSER_MISSING_SHA256, cross_site_status: crossSite.status()};
+}
+
 async function run() {
   const phase = process.argv[2];
   const expectedPoint = process.env.OBJECT_STORAGE_DR_BROWSER_POINT;
@@ -431,6 +483,12 @@ async function run() {
   try {
     if (phase === 'pairing') {
       const result = await checkPairing(browser, origin, errors);
+      assert.deepEqual(errors, []);
+      console.log(JSON.stringify(result));
+      return;
+    }
+    if (phase === 'queue') {
+      const result = await checkReplicationQueue(browser, origin, errors);
       assert.deepEqual(errors, []);
       console.log(JSON.stringify(result));
       return;

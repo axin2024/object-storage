@@ -112,6 +112,7 @@ dialog::backdrop { background: #162e4380; }
 #byte-range input { width: 9rem; min-width: 0; }
 #archive-back { margin-bottom: 12px; }
 #dr-recovery-direction { color: var(--muted); overflow-wrap: anywhere; }
+#dr-queue-facts dd { white-space: pre-line; }
 #dr-catalog > .table-wrap { margin-bottom: 12px; }
 dl { display: grid; grid-template-columns: minmax(64px, max-content) minmax(0, 1fr); gap: 5px 13px; margin: 8px 0 12px; overflow-wrap: anywhere; }
 dt { color: var(--muted); }

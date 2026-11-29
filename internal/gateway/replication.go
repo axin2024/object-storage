@@ -14,6 +14,8 @@ func (g native) registerReplication(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/site", g.authorize(g.siteIdentity))
 	mux.HandleFunc("GET /v1/buckets/{bucket}/replication", g.authorize(g.replicationRule))
 	mux.HandleFunc("GET /v1/buckets/{bucket}/replication/progress", g.authorize(g.replicationProgress))
+	mux.HandleFunc("GET /v1/buckets/{bucket}/replication/queue", g.authorize(g.replicationQueue))
+	mux.HandleFunc("GET /v1/buckets/{bucket}/replication/queue/{sequence}", g.authorize(g.replicationQueueVersion))
 	mux.HandleFunc("POST /v1/buckets/{bucket}/replication/retry", g.authorize(g.retryReplication))
 	mux.HandleFunc("POST /v1/buckets/{bucket}/replication/offer", g.authorize(g.replicationOffer))
 	mux.HandleFunc("POST /v1/buckets/{bucket}/replication/confirm", g.authorize(g.replicationConfirm))
@@ -50,6 +52,38 @@ func (g native) replicationProgress(w http.ResponseWriter, r *http.Request, p me
 		return
 	}
 	writeJSON(w, http.StatusOK, progress)
+}
+
+func (g native) replicationQueue(w http.ResponseWriter, r *http.Request, p metadata.Principal) {
+	var after uint64
+	var err error
+	if raw := r.URL.Query().Get("after"); raw != "" {
+		after, err = parsePositive(raw)
+	}
+	if err != nil {
+		g.failure(w, metadata.ErrInvalid)
+		return
+	}
+	page, err := g.store.ReplicationQueue(r.Context(), p, r.PathValue("bucket"), after)
+	if err != nil {
+		g.failure(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, page)
+}
+
+func (g native) replicationQueueVersion(w http.ResponseWriter, r *http.Request, p metadata.Principal) {
+	sequence, err := parsePositive(r.PathValue("sequence"))
+	if err != nil || sequence == 0 {
+		g.failure(w, metadata.ErrInvalid)
+		return
+	}
+	version, err := g.store.ReplicationQueueVersion(r.Context(), p, r.PathValue("bucket"), sequence)
+	if err != nil {
+		g.failure(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, version)
 }
 
 func (g native) peerRequest(w http.ResponseWriter, r *http.Request, expected metadata.ReplicaRequest) (metadata.ReplicaRequest, bool) {

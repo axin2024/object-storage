@@ -299,7 +299,19 @@ func TestMySQLReplicationRestartsMissingPartAndOrdersDelete(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sender.Close()
-	rule, err := sender.Copy(ctx, a.actor, a.Bucket, 1)
+	var rule metadata.ReplicationRule
+	if os.Getenv("OBJECT_STORAGE_DR_BROWSER_SCRIPT") != "" {
+		primary := httptest.NewServer(HandlerWithReplication(a.store, a.controller, logger, sender))
+		defer primary.Close()
+		runDRBrowser(t, "queue", primary, a.token, 0, "OBJECT_STORAGE_BROWSER_BUCKET="+a.Bucket,
+			"OBJECT_STORAGE_BROWSER_PEER_ORIGIN="+standby.URL, "OBJECT_STORAGE_BROWSER_PEER_TOKEN="+b.token,
+			"OBJECT_STORAGE_BROWSER_PEER_BUCKET="+b.Bucket, "OBJECT_STORAGE_BROWSER_QUEUE_KEY="+objectKey,
+			"OBJECT_STORAGE_BROWSER_QUEUE_SHA256="+*object.Manifest.SHA256,
+			"OBJECT_STORAGE_BROWSER_MISSING_SHA256="+object.Manifest.Parts[7].SHA256)
+		rule, err = a.store.ReplicationRule(ctx, a.actor, a.Bucket)
+	} else {
+		rule, err = sender.Retry(ctx, a.actor, a.Bucket, 1)
+	}
 	callsMu.Lock()
 	retried := slices.Clone(parts)
 	callsMu.Unlock()
