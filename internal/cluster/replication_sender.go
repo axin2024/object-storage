@@ -45,6 +45,10 @@ func (s *ReplicationSender) Close() {
 	s.http.CloseIdleConnections()
 }
 
+func (s *ReplicationSender) PeerOrigin() string {
+	return s.origin
+}
+
 func (s *ReplicationSender) Copy(ctx context.Context, principal metadata.Principal, bucket string, limit int) (metadata.ReplicationRule, error) {
 	return s.copy(ctx, principal, bucket, limit, 0)
 }

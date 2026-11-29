@@ -9,10 +9,26 @@ import (
 func (g native) registerFailover(mux *http.ServeMux) {
 	bucket := "/v1/buckets/{bucket}"
 	mux.HandleFunc("GET "+bucket+"/replication/exercises", g.authorize(g.failoverHistory))
+	mux.HandleFunc("GET "+bucket+"/replication/versions/{sequence}", g.authorize(g.exerciseVersion))
 	mux.HandleFunc("POST "+bucket+"/replication/fence", g.authorize(g.fenceWriter))
 	mux.HandleFunc("POST "+bucket+"/replication/rejoin", g.authorize(g.rejoinStandby))
 	mux.HandleFunc("POST "+bucket+"/recovery-points/{point}/preview", g.authorize(g.previewFailover))
 	mux.HandleFunc("POST "+bucket+"/recovery-points/{point}/promote", g.authorize(g.promoteRecovery))
+}
+
+func (g native) exerciseVersion(w http.ResponseWriter, r *http.Request, p metadata.Principal) {
+	sequence, err := parsePositive(r.PathValue("sequence"))
+	if err != nil || sequence == 0 {
+		g.failure(w, metadata.ErrInvalid)
+		return
+	}
+	params := r.URL.Query()
+	version, err := g.store.ReplicationVersion(r.Context(), p, r.PathValue("bucket"), params.Get("pair"), params.Get("site"), sequence)
+	if err != nil {
+		g.failure(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, version)
 }
 
 func (g native) failoverHistory(w http.ResponseWriter, r *http.Request, p metadata.Principal) {

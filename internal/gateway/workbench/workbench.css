@@ -88,6 +88,7 @@ td:not(:first-child) { min-width: 90px; }
 .dr-group > .panel + .panel { margin-top: 10px; }
 .dr-group > summary { color: var(--brand); cursor: pointer; margin-bottom: 10px; }
 .dr-group .panel input:not([type="checkbox"]), .dr-group .panel select { min-width: 0; }
+.dr-version-links { display: grid; gap: 6px; justify-items: start; }
 #upload-status { margin: 0; overflow-wrap: anywhere; }
 .metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .metric { display: grid; color: var(--muted); gap: 2px; }
@@ -130,6 +131,11 @@ dd { margin: 0; }
 @media (max-width: 510px) {
   .upload-grid, .metrics { grid-template-columns: 1fr; }
   th, td { padding: 8px 9px; }
+  #dr-manifest table { table-layout: fixed; }
+  #dr-manifest :is(th, td) { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+  #dr-manifest th:nth-child(1) { width: 14%; }
+  #dr-manifest th:nth-child(2), #dr-manifest th:nth-child(3) { width: 28%; }
+  #dr-manifest th:nth-child(4) { width: 13%; }
   #dr-queue table { table-layout: fixed; }
   #dr-queue :is(th, td) { padding-inline: 6px; overflow-wrap: anywhere; }
   #dr-queue th:first-child { width: 18%; }

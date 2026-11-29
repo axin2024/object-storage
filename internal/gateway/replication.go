@@ -51,7 +51,14 @@ func (g native) replicationProgress(w http.ResponseWriter, r *http.Request, p me
 		g.failure(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, progress)
+	result := struct {
+		metadata.ReplicationProgress
+		PeerOrigin string `json:"peer_origin,omitempty"`
+	}{ReplicationProgress: progress}
+	if g.sender != nil {
+		result.PeerOrigin = g.sender.PeerOrigin()
+	}
+	writeJSON(w, http.StatusOK, result)
 }
 
 func (g native) replicationQueue(w http.ResponseWriter, r *http.Request, p metadata.Principal) {

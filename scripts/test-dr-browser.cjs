@@ -474,6 +474,50 @@ async function checkReplicationQueue(browser, origin, errors) {
     missing_sha256: env.OBJECT_STORAGE_BROWSER_MISSING_SHA256, cross_site_status: crossSite.status()};
 }
 
+async function checkExerciseVersions(page, errors) {
+  const env = process.env;
+  const report = page.locator('#dr-reports tr').filter({hasText: '回切原主站'});
+  await report.getByRole('cell', {name: '106', exact: true}).first().waitFor();
+  await report.getByRole('button', {name: /^清单 #/}).press('Enter');
+  await page.waitForFunction(() => document.activeElement?.id === 'dr-manifest-title');
+  const next = page.getByRole('button', {name: '下一页', exact: true});
+  await next.press('Enter');
+  await page.locator('#dr-entries tr').first().getByRole('cell', {name: '51', exact: true}).waitFor();
+  await next.press('Enter');
+  const row = page.locator('#dr-entries tr').filter({has: page.getByRole('cell', {name: '106', exact: true})});
+  const peerLink = row.getByRole('link', {name: '打开对端版本'});
+  const destination = new URL(await peerLink.getAttribute('href'));
+  assert.equal(destination.origin, env.OBJECT_STORAGE_BROWSER_PEER_ORIGIN);
+  assert.equal(destination.search, '');
+  assert.equal(new URLSearchParams(destination.hash.slice(1)).get('sequence'), '106');
+  assert.equal(await peerLink.getAttribute('rel'), 'noopener noreferrer');
+  await page.setViewportSize({width: 390, height: 844});
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await row.scrollIntoViewIfNeeded();
+  assert(await peerLink.evaluate(link => link.getBoundingClientRect().right <= link.closest('.table-wrap').getBoundingClientRect().right + 1));
+  await capture(page, 'failback-version-links-390');
+  const opened = page.context().waitForEvent('page');
+  await peerLink.press('Enter');
+  const peer = await opened;
+  await peer.setViewportSize({width: 390, height: 844});
+  peer.on('pageerror', error => errors.push(error.message));
+  await peer.getByLabel('访问令牌').waitFor();
+  assert.equal(await peer.locator('#details').isVisible(), false);
+  await peer.getByLabel('访问令牌').fill(env.OBJECT_STORAGE_BROWSER_PEER_TOKEN);
+  await peer.getByRole('button', {name: '连接工作台'}).click();
+  const details = current => current.locator('#object-detail');
+  const versionID = current => details(current).getByText('版本 ID', {exact: true}).locator('xpath=following-sibling::dd[1]');
+  await details(peer).getByText(env.OBJECT_STORAGE_BROWSER_VERSION_SHA256, {exact: true}).waitFor();
+  assert.equal(await versionID(peer).textContent(), env.OBJECT_STORAGE_BROWSER_PEER_VERSION);
+  await capture(peer, 'failback-peer-version-390');
+  await row.getByRole('button', {name: '#' + env.OBJECT_STORAGE_BROWSER_LOCAL_VERSION}).press('Enter');
+  await details(page).getByText(env.OBJECT_STORAGE_BROWSER_VERSION_SHA256, {exact: true}).waitFor();
+  assert.equal(await versionID(page).textContent(), env.OBJECT_STORAGE_BROWSER_LOCAL_VERSION);
+  await capture(page, 'failback-local-version-390');
+  return {sequence: 106, sha256: env.OBJECT_STORAGE_BROWSER_VERSION_SHA256,
+    local_version: Number(env.OBJECT_STORAGE_BROWSER_LOCAL_VERSION), peer_version: Number(env.OBJECT_STORAGE_BROWSER_PEER_VERSION)};
+}
+
 async function run() {
   const phase = process.argv[2];
   const expectedPoint = process.env.OBJECT_STORAGE_DR_BROWSER_POINT;
@@ -559,7 +603,7 @@ async function run() {
       assert.match(await page.locator('#dr-preview-result').textContent(), /101–104/);
       assert.match(await page.locator('#dr-preview-result').textContent(), /隔离依据尚未核验/);
       assert.match(await page.locator('#dr-preview-result').textContent(), /north-one.*south-one/);
-      const versionAt = row => row.locator('td').nth(2).textContent();
+      const versionAt = row => row.getByRole('button', {name: /^#\d+$/}).textContent();
       const entries = page.locator('#dr-entries tr');
       const versionRange = [await versionAt(entries.first()), await versionAt(entries.last())];
       for (const version of versionRange) assert.match(version, /^#\d+$/);
@@ -597,11 +641,18 @@ async function run() {
         await page.locator('#dr-manifest').screenshot({path: join(process.env.OBJECT_STORAGE_BROWSER_EVIDENCE, 'verified-recovery-versions-390.png')});
       }
       result.mobile_width = 390;
+    } else if (phase === 'exercise-versions') {
+      Object.assign(result, await checkExerciseVersions(page, errors));
     } else {
       assert.equal(phase, 'returned');
       const records = page.locator('#dr-reports');
       await records.getByRole('cell', {name: '101–104', exact: true}).waitFor();
-      assert.equal(await records.locator('tr').count(), 3);
+      assert.equal(await records.locator('tr').count(), 4);
+      const catchUp = records.locator('tr').filter({hasText: '复制追平'});
+      assert.equal(await catchUp.getByRole('cell', {name: '106', exact: true}).count(), 2);
+      await catchUp.getByRole('cell', {name: /^\d+ ms$/}).waitFor();
+      const times = await records.locator('tr td:nth-child(8)').allTextContents();
+      assert.deepEqual(times, [...times].sort().reverse());
       assert.match(await page.locator('#dr-status').textContent(), /已记录的缺口101–104/);
       assert.match(await page.locator('#dr-status').textContent(), /写入代际3/);
       assert.match(await page.locator('#dr-status').textContent(), /复制处理水位107/);

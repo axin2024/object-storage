@@ -666,6 +666,7 @@ listen('login', 'submit', async (event) => {
   byID('logout').hidden = false;
   byID('app').hidden = false;
   await chooseView('objects');
+  await openExerciseVersionFromURL();
 }, 'connect-message');
 
 listen('logout', 'click', () => {

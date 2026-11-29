@@ -76,7 +76,7 @@
 | `POST /versions/{version}/archive/releases` | 传入 `expected_revision` 和 `reason`，申请解除冻结 |
 | `POST /versions/{version}/archive/releases/{release}/approve` | 用另一枚管理员凭据审批申请 |
 | `GET /replication` | 读取本站角色、对端标识及规则修订 |
-| `GET /replication/progress` | 读取处理水位、最后无缺口水位、缺片和待复制情况 |
+| `GET /replication/progress` | 读取处理水位、最后无缺口水位、缺片和待复制情况。有 `-peer-origin` 时返回同配对用途的 `peer_origin` |
 | `POST /replication/offer` | 用 `role`、`hash` 和 `peer` 信息签发邀请 |
 | `POST /replication/confirm` | 用 `peer_ticket` 和 `expected_revision` 确认对端 |
 | `POST /replication/retry` | 按 `source_seq` 重试配置对端的最早未确认版本 |
@@ -87,7 +87,8 @@
 | `GET /recovery-points/{point}/attestation` | 获取签名清单凭据 |
 | `POST /recovery-points/{point}/compare` | 传入 `peer_attestation` 比较对端清单 |
 | `GET /recovery-points/{point}/restore.zip` | 按 `prefix` 和 `after` 下载最多 50 个版本的隔离包，下一页使用包内 `manifest.json` 的游标 |
-| `GET /replication/exercises` | 按 `before` 和 `limit` 列出切换记录 |
+| `GET /replication/exercises` | 按 `before` 和 `limit` 列出切换记录。完成反向追平后隔离时，回执记录确认水位、提升时间和最后一次追平确认时间 |
+| `GET /replication/versions/{sequence}?pair=…&site=…` | 在当前凭据有权读的指定桶中，按配对、本站标识和复制序号读取本站版本。已隔离的缺口版本返回 404 |
 | `POST /replication/fence` | 传入 `expected_epoch` 和 `reason`，隔离本站写端并签发凭据 |
 | `POST /recovery-points/{point}/preview` | 用 `known_source_high_water` 和可选 `isolation_receipt` 预览缺口 |
 | `POST /recovery-points/{point}/promote` | 用 `expected_epoch`、`isolation_receipt` 和 `accepted_gap` 提升备站 |

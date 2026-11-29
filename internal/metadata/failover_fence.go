@@ -12,21 +12,29 @@ import (
 )
 
 type FailoverReceipt struct {
-	ID         uint64    `json:"exercise_id"`
-	Action     string    `json:"action"`
-	Site       string    `json:"site_id"`
-	Owner      string    `json:"active_site,omitempty"`
-	Epoch      uint64    `json:"write_epoch"`
+	ID         uint64           `json:"exercise_id"`
+	Action     string           `json:"action"`
+	Site       string           `json:"site_id"`
+	Owner      string           `json:"active_site,omitempty"`
+	Epoch      uint64           `json:"write_epoch"`
+	Checkpoint uint64           `json:"checkpoint"`
+	SourceHigh uint64           `json:"source_high_water"`
+	Gap        []uint64         `json:"gap_range"`
+	Point      uint64           `json:"recovery_point_id,omitempty"`
+	Manifest   string           `json:"manifest_hash,omitempty"`
+	Isolation  string           `json:"isolation_receipt,omitempty"`
+	Promotion  string           `json:"promotion_receipt,omitempty"`
+	Reason     string           `json:"reason,omitempty"`
+	At         time.Time        `json:"recorded_at"`
+	FencedAt   time.Time        `json:"fenced_at"`
+	ElapsedMS  int64            `json:"elapsed_ms"`
+	CatchUp    *FailoverCatchUp `json:"catch_up,omitempty"`
+}
+
+type FailoverCatchUp struct {
 	Checkpoint uint64    `json:"checkpoint"`
-	SourceHigh uint64    `json:"source_high_water"`
-	Gap        []uint64  `json:"gap_range"`
-	Point      uint64    `json:"recovery_point_id,omitempty"`
-	Manifest   string    `json:"manifest_hash,omitempty"`
-	Isolation  string    `json:"isolation_receipt,omitempty"`
-	Promotion  string    `json:"promotion_receipt,omitempty"`
-	Reason     string    `json:"reason,omitempty"`
+	StartedAt  time.Time `json:"started_at"`
 	At         time.Time `json:"recorded_at"`
-	FencedAt   time.Time `json:"fenced_at"`
 	ElapsedMS  int64     `json:"elapsed_ms"`
 }
 
@@ -71,6 +79,10 @@ func (s *Store) FenceWriter(ctx context.Context, actor Principal, bucket, key st
 			if rule.WriteEpoch != input.Epoch || (rule.Role != "primary" && rule.Role != "isolated") {
 				return FailoverReceipt{}, &FailoverStateError{Rule: rule}
 			}
+			catchUp, err := fenceCatchUp(ctx, tx, rule, now)
+			if err != nil {
+				return FailoverReceipt{}, err
+			}
 			if rule.Role == "primary" {
 				if _, err := tx.ExecContext(ctx, `UPDATE storage_replication_rules SET role='isolated',rule_rev=rule_rev+1
 					WHERE bucket_id=?`, rule.BucketID); err != nil {
@@ -81,8 +93,29 @@ func (s *Store) FenceWriter(ctx context.Context, actor Principal, bucket, key st
 				High: rule.LocalSequence, IssuedAt: now, ExpiresAt: now.Add(15 * time.Minute), Request: key}
 			proof, err := signSiteMessage(signer, "isolation", claim)
 			return FailoverReceipt{Isolation: proof, Epoch: rule.WriteEpoch, Checkpoint: rule.Acknowledged,
-				SourceHigh: rule.LocalSequence, Gap: failoverGap(rule.Acknowledged, rule.LocalSequence), FencedAt: now, Reason: input.Reason}, err
+				SourceHigh: rule.LocalSequence, Gap: failoverGap(rule.Acknowledged, rule.LocalSequence), FencedAt: now, Reason: input.Reason,
+				CatchUp: catchUp}, err
 		})
+}
+
+func fenceCatchUp(ctx context.Context, tx *sql.Tx, rule ReplicationRule, now time.Time) (*FailoverCatchUp, error) {
+	if rule.Role != "primary" || rule.WriteEpoch == 1 || rule.Acknowledged != rule.LocalSequence || rule.LastCopiedAt == nil {
+		return nil, nil
+	}
+	promoted, _, err := readFailoverReceipt(tx.QueryRowContext(ctx, `SELECT id,request_digest,response FROM storage_failover_events
+		WHERE tenant_id=? AND bucket_id=? AND action='promote' ORDER BY id DESC LIMIT 1`, rule.TenantID, rule.BucketID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	confirmed := *rule.LastCopiedAt
+	if promoted.Epoch != rule.WriteEpoch || rule.Acknowledged <= promoted.Checkpoint || confirmed.Before(promoted.At) || confirmed.After(now) {
+		return nil, nil
+	}
+	return &FailoverCatchUp{Checkpoint: rule.Acknowledged, StartedAt: promoted.At, At: confirmed,
+		ElapsedMS: confirmed.Sub(promoted.At).Milliseconds()}, nil
 }
 
 func (s *Store) failoverOperation(ctx context.Context, actor Principal, bucketName, key, action string, input any,
@@ -164,6 +197,31 @@ func readFailoverReceipt(row siteRow) (FailoverReceipt, []byte, error) {
 	err := json.Unmarshal(raw, &receipt)
 	receipt.ID = id
 	return receipt, digest, err
+}
+
+func (s *Store) ReplicationVersion(ctx context.Context, actor Principal, bucketName, pair, site string, sequence uint64) (Version, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return Version{}, err
+	}
+	defer tx.Rollback()
+	bucket, _, err := scopedBucket(ctx, tx, actor, bucketName)
+	if err != nil {
+		return Version{}, err
+	}
+	rule, _, err := readReplicationRule(tx.QueryRowContext(ctx, ruleSelect+" WHERE r.tenant_id=? AND r.bucket_id=?", actor.tenant, bucket))
+	if err != nil {
+		return Version{}, err
+	}
+	if rule.PairedAt == nil || pair != rule.ID || site != rule.Local.ID {
+		return Version{}, ErrNotFound
+	}
+	version, err := scanVersion(tx.QueryRowContext(ctx, versionSelect+` WHERE v.tenant_id=? AND v.bucket_id=?
+		AND v.bucket_sequence=? AND v.quarantined_at IS NULL`, actor.tenant, bucket, sequence))
+	if err != nil {
+		return Version{}, err
+	}
+	return version, tx.Commit()
 }
 
 func (s *Store) ListFailoverReceipts(ctx context.Context, actor Principal, bucketName string, before uint64, limit int) ([]FailoverReceipt, error) {

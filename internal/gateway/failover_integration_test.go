@@ -279,6 +279,12 @@ func TestMySQLFailoverFrom100AndReverse104WithWriteEpochs(t *testing.T) {
 	var secondFence, returned, joinB metadata.FailoverReceipt
 	exchange(serverB, b, http.MethodPost, pathB+"/replication/fence", "isolate-b", 0,
 		metadata.FenceInput{Epoch: 2, Reason: "planned return after reverse catch-up"}, http.StatusOK, &secondFence)
+	catchUp := secondFence.CatchUp
+	if firstFence.CatchUp != nil || catchUp == nil || catchUp.Checkpoint != 106 || !catchUp.StartedAt.Equal(promoted.At) ||
+		catchUp.At.Before(catchUp.StartedAt) || catchUp.At.After(secondFence.At) ||
+		catchUp.ElapsedMS != catchUp.At.Sub(catchUp.StartedAt).Milliseconds() {
+		t.Fatalf("caught-up checkpoint and timing: %+v", catchUp)
+	}
 	exchange(serverA, a, http.MethodPost, fmt.Sprintf("%s/recovery-points/%d/promote", pathA, standbyPoint.ID), "return-a", 0,
 		metadata.PromoteInput{Epoch: 2, Isolation: secondFence.Isolation, Gap: []uint64{}}, http.StatusOK, &returned)
 	exchange(serverB, b, http.MethodPost, pathB+"/replication/rejoin", "join-b", 0,
@@ -288,17 +294,59 @@ func TestMySQLFailoverFrom100AndReverse104WithWriteEpochs(t *testing.T) {
 	}
 	var reports []metadata.FailoverReceipt
 	exchange(serverB, b, http.MethodGet, pathB+"/replication/exercises", "", 0, nil, http.StatusOK, &reports)
-	if len(reports) != 3 || reports[2].ID != promoted.ID || !slices.Equal(reports[2].Gap, []uint64{101, 104}) {
+	if len(reports) != 3 || reports[2].ID != promoted.ID || !slices.Equal(reports[2].Gap, []uint64{101, 104}) ||
+		reports[1].CatchUp == nil || *reports[1].CatchUp != *catchUp {
 		t.Fatalf("persisted exercise report: %+v", reports)
 	}
+	var localVersion, peerVersion metadata.Version
+	versionTail := "/replication/versions/106?pair=" + rule.ID + "&site="
+	exchange(serverA, a, http.MethodGet, pathA+versionTail+a.ID, "", 0, nil, http.StatusOK, &localVersion)
+	exchange(serverB, b, http.MethodGet, pathB+versionTail+b.ID, "", 0, nil, http.StatusOK, &peerVersion)
+	if localVersion.ID == peerVersion.ID || localVersion.ObjectKey != object || peerVersion.ObjectKey != object ||
+		localVersion.SHA256 == nil || peerVersion.SHA256 == nil || *localVersion.SHA256 != *peerVersion.SHA256 {
+		t.Fatalf("expected two site-local IDs for the same recovery version: %+v %+v", localVersion, peerVersion)
+	}
+	exchange(serverA, a, http.MethodGet, pathA+versionTail+b.ID, "", 0, nil, http.StatusNotFound, nil)
+	exchange(serverA, a, http.MethodGet, pathA+"/replication/versions/103?pair="+rule.ID+"&site="+a.ID, "", 0, nil, http.StatusNotFound, nil)
+	exchange(serverA, b, http.MethodGet, pathA+versionTail+a.ID, "", 0, nil, http.StatusUnauthorized, nil)
 	write(a, 3, 107)
 	rule, err = copyTo(a, serverB.URL, 1)
 	if err != nil || rule.Acknowledged != 107 {
 		t.Fatalf("original site writes and replicates after planned return: %+v %v", rule, err)
 	}
 	runDRBrowser(t, "returned", serverB, b.token, sourcePoint.ID)
+	if os.Getenv("OBJECT_STORAGE_DR_BROWSER_SCRIPT") != "" {
+		runExerciseVersionBrowser(t, a, b, logger, standbyPoint.ID, localVersion, peerVersion)
+	}
 	t.Logf("exercise_id=%d point=%d complete=100 source_high=104 gap=%v epoch=2 duration_ms=%d reverse_before=105 reverse_after=106 returned_epoch=3 returned_checkpoint=106 manifests_sha256=%s verified_versions_each=102 post_return_checkpoint=%d",
 		promoted.ID, before.ID, promoted.Gap, promoted.ElapsedMS, standbyPoint.Manifest, rule.Acknowledged)
+}
+
+func runExerciseVersionBrowser(t *testing.T, a, b replicaFixture, logger *slog.Logger, point uint64, local, peer metadata.Version) {
+	t.Helper()
+	serverA, serverB := httptest.NewUnstartedServer(nil), httptest.NewUnstartedServer(nil)
+	t.Cleanup(serverA.Close)
+	t.Cleanup(serverB.Close)
+	sender, err := cluster.NewReplicationSender(a.controller, "http://"+serverB.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(sender.Close)
+	serverA.Config.Handler = HandlerWithReplication(a.store, a.controller, logger, sender)
+	serverB.Config.Handler = Handler(b.store, b.controller, logger)
+	serverA.Start()
+	serverB.Start()
+	reviewer, err := a.store.IssueCredential(t.Context(), a.Tenant, a.Bucket, "exercise-reader", metadata.Read, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerReader, err := b.store.IssueCredential(t.Context(), b.Tenant, b.Bucket, "exercise-reader", metadata.Read, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runDRBrowser(t, "exercise-versions", serverA, reviewer.Token, point, "OBJECT_STORAGE_BROWSER_PEER_ORIGIN="+serverB.URL,
+		"OBJECT_STORAGE_BROWSER_PEER_TOKEN="+peerReader.Token, fmt.Sprintf("OBJECT_STORAGE_BROWSER_LOCAL_VERSION=%d", local.ID),
+		fmt.Sprintf("OBJECT_STORAGE_BROWSER_PEER_VERSION=%d", peer.ID), "OBJECT_STORAGE_BROWSER_VERSION_SHA256="+*local.SHA256)
 }
 
 func runDRBrowser(t *testing.T, phase string, server *httptest.Server, token string, point uint64, extraEnv ...string) {

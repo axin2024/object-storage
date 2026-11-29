@@ -1,6 +1,6 @@
 'use strict';
 
-const dr = {site: null, rule: null, page: null, pointID: '', after: 0, preview: null, retries: new Map(),
+const dr = {site: null, rule: null, peerOrigin: '', page: null, pointID: '', after: 0, preview: null, retries: new Map(),
   queueAfter: 0, queueRequest: 0, queueEntry: null, nextSequence: null};
 const drRole = {primary: '主站', standby: '备站', isolated: '已隔离'};
 const drState = {waiting: '待配对', copying: '追赶中', caught_up: '已追平', lagging: '复制滞后', standby: '备站可读', isolated: '已隔离'};
@@ -56,7 +56,7 @@ function discardPreview() {
 }
 
 function resetDisaster() {
-  Object.assign(dr, {site: null, rule: null, page: null, pointID: '', after: 0, preview: null});
+  Object.assign(dr, {site: null, rule: null, peerOrigin: '', page: null, pointID: '', after: 0, preview: null});
   dr.retries.clear();
   for (const id of ['dr-offer', 'dr-confirm', 'dr-create-point', 'dr-prefix-form', 'dr-compare', 'dr-fence', 'dr-preview', 'dr-rejoin']) byID(id).reset();
   byID('dr-ticket').value = '';
@@ -81,6 +81,7 @@ async function loadDisaster(revision) {
   const rule = progress?.rule;
   dr.site = site;
   dr.rule = rule;
+  dr.peerOrigin = progress?.peer_origin || '';
   const admin = state.buckets.get(state.bucket)?.can_admin;
   const ready = Boolean(rule?.paired_at);
   dr.nextSequence = progress?.next_seq;
@@ -145,16 +146,73 @@ async function loadDisaster(revision) {
   byID('dr-open-point').hidden = !points.length;
   const entries = byID('dr-reports');
   entries.replaceChildren();
-  for (const report of reports) {
-    row(entries, [report.exercise_id, drEvent[report.action], `${report.active_site || '无'} · ${report.write_epoch}`, report.checkpoint,
-      gapLabel(report.gap_range), report.elapsed_ms + ' ms', stamp(report.recorded_at)]);
+  const phases = reports.flatMap(report => report.catch_up ? [report, {
+    ...report, ...report.catch_up, action: 'catch_up', active_site: report.site_id, gap_range: [],
+  }] : [report]);
+  phases.sort((left, right) => Date.parse(right.recorded_at) - Date.parse(left.recorded_at));
+  for (const report of phases) {
+    const label = report.action === 'catch_up' ? '复制追平' : report.action === 'promote'
+      ? (report.write_epoch % 2 === 1 ? '回切原主站' : '切换至备站') : drEvent[report.action];
+    const point = report.recovery_point_id ? action(`清单 #${report.recovery_point_id}`, async () => {
+      await openDRPoint(String(report.recovery_point_id));
+      if (state.view === 'disaster' && dr.pointID === String(report.recovery_point_id)) byID('dr-manifest-title').focus();
+    }) : '—';
+    row(entries, [report.exercise_id, label, `${report.active_site || '无'} · ${report.write_epoch}`,
+      report.checkpoint, report.source_high_water, gapLabel(report.gap_range),
+      report.action === 'fence' ? '—' : report.elapsed_ms + ' ms', new Date(report.recorded_at).toISOString(), point]);
   }
-  if (!reports.length) empty(entries, 7, '暂无演练记录');
+  if (!reports.length) empty(entries, 9, '暂无演练记录');
   if (chosen) await openDRPoint(String(chosen.recovery_point_id), 0, revision);
   else {
     dr.pointID = '';
     byID('dr-manifest').hidden = true;
   }
+}
+
+function exerciseVersionLocator(site, entry) {
+  return {bucket: site.bucket, pair: dr.rule.pair_id, site: site.site_id, sequence: String(entry.source_seq),
+    key: entry.object_key, kind: entry.kind, sha256: entry.sha256 || ''};
+}
+
+async function openExerciseVersion(locator, source) {
+  const revision = state.revision;
+  const {bucket, pair, site, sequence, key, kind, sha256} = locator;
+  if (!state.buckets.has(bucket) || !/^[1-9][0-9]*$/.test(sequence) || !/^[0-9a-f]{64}$/.test(pair)) {
+    throw new Error('此演练版本路径无效或当前凭据无权访问该存储桶');
+  }
+  const path = `/v1/buckets/${encodeURIComponent(bucket)}/replication/versions/${sequence}?${query({pair, site})}`;
+  const version = await data(path);
+  if (revision !== state.revision) return;
+  if (version.object_key !== key || version.kind !== kind || (version.sha256 || '') !== sha256) {
+    throw new Error('站点版本与恢复清单不一致');
+  }
+  state.bucket = bucket;
+  byID('bucket').value = bucket;
+  await chooseView('objects');
+  if (state.revision === revision + 1) await openDetails(version, source);
+}
+
+async function openExerciseVersionFromURL() {
+  const fragment = new URLSearchParams(location.hash.slice(1));
+  if (!fragment.has('exercise-version')) return;
+  const locator = Object.fromEntries(fragment);
+  try { await openExerciseVersion(locator); }
+  catch (error) { message('message', error.message, true); }
+}
+
+function exercisePeerLink(entry) {
+  const path = '/#' + query({'exercise-version': '1', ...exerciseVersionLocator(dr.rule.peer, entry)});
+  if (!dr.peerOrigin) {
+    return action('复制对端路径', async () => {
+      await navigator.clipboard.writeText(path);
+      message('dr-version-note', '已复制路径。请附到已核验的对端工作台地址，打开后用对端凭据登录。');
+    }, 'object-key', 'dr-version-note');
+  }
+  const link = element('a', '打开对端版本', 'object-key');
+  link.href = dr.peerOrigin + path;
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  return link;
 }
 
 async function loadReplicationQueue(revision = state.revision, append = false) {
@@ -239,7 +297,13 @@ async function openDRPoint(point, after = 0, revision = state.revision) {
     ['版本数', item.version_count], ['已核验对象', item.verified_objects], ['删除标记', item.delete_markers],
     ['已回收对象', item.pruned_objects], ['受损对象', item.damaged_objects], ['有效至', stamp(item.expires_at)],
   ]);
-  for (const entry of page.entries) row(table, [entry.source_seq, entry.object_key, '#' + entry.version_id, size(entry.bytes), drCheck[entry.result]]);
+  for (const entry of page.entries) {
+    const version = action('#' + entry.version_id, () => openExerciseVersion(exerciseVersionLocator(dr.rule.local, entry), version),
+      'object-key', 'dr-version-note');
+    const links = element('div', undefined, 'dr-version-links');
+    links.append(version, exercisePeerLink(entry));
+    row(table, [entry.source_seq, entry.object_key, links, size(entry.bytes), drCheck[entry.result]]);
+  }
   if (!page.entries.length) empty(table, 5, '此页无匹配版本');
   byID('dr-verify').hidden = !pending || !item.active || !state.buckets.get(state.bucket)?.can_admin;
   byID('dr-restore').hidden = pending || !item.active || !page.entries.length;
@@ -247,6 +311,7 @@ async function openDRPoint(point, after = 0, revision = state.revision) {
   byID('dr-compare').hidden = pending;
   byID('dr-more').hidden = !page.next;
   byID('dr-manifest').hidden = false;
+  message('dr-version-note');
   message('dr-comparison');
 }
 
