@@ -70,6 +70,52 @@ async function checkPublicGates(browser, page, origin, token, version) {
   }
 }
 
+async function checkObjectPagination(page, origin) {
+  const prefix = 'reports/paged/';
+  const keys = Array.from({length: 42}, (_, index) => `${prefix}${String(index + 1).padStart(2, '0')}.bin`);
+  const byte = Buffer.from([43]);
+  const sha256 = createHash('sha256').update(byte).digest('hex');
+  const headers = {Authorization: `Bearer ${process.env.OBJECT_STORAGE_DR_BROWSER_TOKEN}`};
+  const uploadURL = `${origin}/v1/buckets/${process.env.OBJECT_STORAGE_BROWSER_BUCKET}/uploads`;
+  const fixture = async (key) => {
+    const created = await page.request.post(uploadURL, {headers, data: {object_key: key, planned_bytes: byte.length}});
+    assert.ok(created.ok(), `Create fixture ${key}`);
+    const {upload_id} = await created.json();
+    const path = `${origin}/v1/uploads/${upload_id}`;
+    const part = await page.request.put(`${path}/parts/1`, {headers: {...headers, 'X-Checksum-SHA256': sha256}, data: byte});
+    assert.ok(part.ok(), `Upload fixture ${key}`);
+    const completed = await page.request.post(`${path}/complete`, {headers, data: {parts: [{part_number: 1, sha256}]}});
+    assert.ok(completed.ok(), `Publish fixture ${key}`);
+  };
+  for (const key of [...keys, 'reports/outside.bin']) await fixture(key);
+
+  await page.getByLabel('包含历史版本').uncheck();
+  await page.getByLabel('键前缀').fill(prefix);
+  await useKey(page, page.getByRole('button', {name: '筛选', exact: true}));
+  const more = page.getByRole('button', {name: '下一页', exact: true});
+  await more.waitFor();
+  const rows = page.locator('#object-rows .object-key');
+  assert.deepEqual(await rows.allTextContents(), keys.slice(0, 40));
+  await more.press('Enter');
+  const last = page.getByRole('button', {name: keys.at(-1), exact: true});
+  await last.waitFor();
+  assert.deepEqual(await rows.allTextContents(), keys);
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({width, height: 844});
+    await last.press('Enter');
+    await page.getByRole('heading', {name: keys.at(-1), exact: true}).waitFor();
+    await page.locator('#object-detail').getByText('1 B', {exact: true}).waitFor();
+    assert.equal(await page.locator('#range-end').inputValue(), '0');
+    await page.locator('#details').getByRole('button', {name: '关闭', exact: true}).press('Enter');
+    await page.locator('#details').waitFor({state: 'hidden'});
+    await page.waitForFunction(key => document.activeElement?.textContent === key, keys.at(-1));
+    assert.equal(await page.getByLabel('键前缀').inputValue(), prefix);
+    assert.deepEqual(await rows.allTextContents(), keys);
+    await capture(page, `object-page-retained-${width}`);
+  }
+  return {prefix, first_page: 40, loaded: keys.length, returned_to: keys.at(-1)};
+}
+
 async function checkObjects(browser, page, origin, errors) {
   const key = 'reports/2026/11/' + 'very-long-versioned-object-name-'.repeat(5) + 'file.bin';
   const content = Buffer.alloc(4 * 1024 * 1024 + 1024, 37);
@@ -258,13 +304,15 @@ async function checkObjects(browser, page, origin, errors) {
     page.waitForEvent('download'), useKey(page, page.getByRole('button', {name: '下载此版本'})),
   ]);
   assert.equal(createHash('sha256').update(readFileSync(await originalDownload.path())).digest('hex'), version.sha256);
+  await page.keyboard.press('Escape');
+  const pagination = await checkObjectPagination(page, origin);
   return {phase: 'objects', chrome_version: browser.version(), upload_session: session, version: version.version_id, sha256: version.sha256,
     uploaded_part_numbers: parts.filter(path => path.includes(`/${session}/`)).map(path => Number(path.split('/').at(-1))),
     self_review_http: selfReview.status(),
     reviewed_by_independent_credential: true, replica_nodes: replicas.parts.map(part => part.replicas[0].node),
     reader_report_http: 403, copied_path_verified: true, usage_publish_audit_verified: true,
     retained_until: protection.retain_until, delete_marker: marker.version_id, original_readable_from_history: true,
-    displayed_versions: displayedVersions,
+    displayed_versions: displayedVersions, pagination,
     desktop_width: 1280, mobile_widths: [390, 320]};
 }
 
