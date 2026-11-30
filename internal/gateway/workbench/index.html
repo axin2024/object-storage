@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="/workbench.css">
   <script src="/workbench.js" defer></script>
   <script src="/disaster.js" defer></script>
+  <script src="/tiers.js" defer></script>
 </head>
 <body>
   <header class="topbar">
@@ -47,6 +48,7 @@
           <button type="button" data-view="usage">容量与审计</button>
           <button type="button" data-view="archive">版本归档</button>
           <button type="button" data-view="disaster">跨站容灾</button>
+          <button type="button" data-view="tiers" hidden>分层与费用</button>
         </nav>
       </aside>
       <section class="content">
@@ -294,6 +296,64 @@
             </div>
           </div>
         </section>
+        <section id="tiers" class="view" hidden>
+          <details class="panel">
+            <summary>费率设置</summary>
+            <p id="tier-current-rates" role="status"></p>
+            <form id="tier-rate-form" class="toolbar">
+              <label>币种 <input name="currency" value="CNY" pattern="[A-Z]{3}" maxlength="3" required></label>
+              <label>热层 · 每 GiB 日 <input name="hot_per_gib_day" value="2" type="number" min="0" step="0.000001" required></label>
+              <label>冷层 · 每 GiB 日 <input name="cold_per_gib_day" value="1" type="number" min="0" step="0.000001" required></label>
+              <label>临时恢复 · 每 GiB 日 <input name="restore_per_gib_day" value="2" type="number" min="0" step="0.000001" required></label>
+              <label>迁移 · 每 GiB <input name="migration_per_gib" value="0" type="number" min="0" step="0.000001" required></label>
+              <button type="submit" class="secondary">发布费率</button>
+            </form>
+          </details>
+          <form id="tier-policy-form" class="panel">
+            <h2>分层策略</h2>
+            <div class="toolbar">
+              <label>策略匹配路径 <input name="prefix" placeholder="archive/" maxlength="1024"></label>
+              <label>标签名 <input name="tag" pattern="[a-z][a-z0-9\-]{0,62}"></label>
+              <label>标签值 <input name="value" maxlength="240"></label>
+              <label>版本年龄超过天数 <input name="minimum_age_days" type="number" min="0" max="36500" value="30" required></label>
+              <label>迁移方向 <select name="source"><option value="hot">热层 → 冷层</option><option value="cold">冷层 → 热层</option></select></label>
+              <label>执行周期（秒） <input name="interval_seconds" type="number" min="60" max="2592000" value="3600" required></label>
+            </div>
+            <div class="buttons">
+              <button type="submit" class="secondary">预览影响</button>
+              <button type="button" id="tier-publish" disabled>发布策略</button>
+            </div>
+            <p id="tier-preview-summary" role="status"></p>
+            <div id="tier-preview-table" class="table-wrap" hidden>
+              <table>
+                <thead><tr><th scope="col">版本</th><th scope="col">对象键</th><th scope="col">大小</th><th scope="col">结果</th></tr></thead>
+                <tbody id="tier-preview-rows"></tbody>
+              </table>
+            </div>
+          </form>
+          <h2>迁移与恢复作业</h2>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th scope="col">作业</th><th scope="col">版本</th><th scope="col">方向</th><th scope="col">状态</th><th scope="col">尝试</th><th scope="col">原因或时间</th></tr></thead>
+              <tbody id="tier-jobs"></tbody>
+            </table>
+          </div>
+          <button id="tier-more-jobs" type="button" class="secondary" hidden>更早作业</button>
+          <h2>用量与费用</h2>
+          <form id="tier-cost-form" class="toolbar">
+            <label>起始日（UTC） <input name="from" type="date" required></label>
+            <label>结束日（UTC，含） <input name="to" type="date" required></label>
+            <label>币种 <input name="currency" pattern="[A-Z]{3}" maxlength="3" placeholder="全部"></label>
+            <button class="secondary" type="submit">查询费用</button>
+          </form>
+          <p id="tier-cost-summary" role="status"></p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th scope="col">层级或用量</th><th scope="col">实测量</th><th scope="col">费率版本</th><th scope="col">单价</th><th scope="col">金额</th></tr></thead>
+              <tbody id="tier-cost-rows"></tbody>
+            </table>
+          </div>
+        </section>
         <p id="message" class="notice" role="status" hidden></p>
       </section>
     </div>
@@ -313,6 +373,23 @@
       <button id="open-version-history" class="secondary" type="button">本对象的版本</button>
     </div>
     <ol id="version-history" class="version-history" hidden></ol>
+    <section id="version-tier" hidden aria-label="存储层及恢复">
+      <p id="version-tier-state" role="status"></p>
+      <div class="buttons">
+        <button id="tier-refresh-version" class="secondary" type="button" hidden>刷新恢复状态</button>
+      </div>
+      <form id="tier-restore-form" class="toolbar" hidden>
+        <label>可读窗口（分钟） <input name="minutes" type="number" min="1" max="10080" value="60" required></label>
+        <button type="submit" class="secondary">发起冷层恢复</button>
+      </form>
+      <details id="tier-tag-detail" hidden>
+        <summary>设置版本标签</summary>
+        <form id="tier-tag-form" class="toolbar">
+          <label>版本完整标签 <input name="tags" placeholder='{"archive":"yes"}' required></label>
+          <button class="secondary" type="submit">保存标签</button>
+        </form>
+      </details>
+    </section>
     <div id="download-row" class="buttons" hidden>
       <button id="download" type="button">下载此版本</button>
       <button id="show-replicas" class="secondary" type="button" aria-expanded="false" aria-controls="replica-details" hidden>查看副本位置</button>

@@ -29,6 +29,17 @@ func (g native) readObject(response http.ResponseWriter, request *http.Request, 
 	header := response.Header()
 	header.Set("ETag", etag)
 	header.Set("X-Object-Version", strconv.FormatUint(object.ID, 10))
+	header.Set("X-Storage-Layer", object.Tier.Layer)
+	if object.Tier.Layer == "cold" {
+		restoreStatus := "required"
+		if job := object.Tier.Restore; job != nil {
+			restoreStatus = job.Status
+			if job.AvailableUntil != nil && job.Status == "complete" {
+				header.Set("X-Restore-Until", job.AvailableUntil.UTC().Format(http.TimeFormat))
+			}
+		}
+		header.Set("X-Restore-Status", restoreStatus)
+	}
 	header.Set("Last-Modified", object.CreatedAt.UTC().Format(http.TimeFormat))
 	header.Set("Accept-Ranges", "bytes")
 	header.Set("X-Content-Type-Options", "nosniff")
@@ -68,7 +79,7 @@ func (g native) readObject(response http.ResponseWriter, request *http.Request, 
 		begin()
 		return
 	}
-	if err := g.controller.StreamObject(request.Context(), object, start, count, response, begin); err != nil {
+	if err := g.controller.StreamTierObject(request.Context(), object, start, count, response, begin); err != nil {
 		if started {
 			g.logger.Warn("object response was interrupted", "version_id", object.ID, "error", err)
 			panic(http.ErrAbortHandler)

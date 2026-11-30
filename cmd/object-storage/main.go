@@ -35,7 +35,7 @@ func main() {
 
 func run(ctx context.Context, args []string, logger *slog.Logger) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		fmt.Fprintln(os.Stderr, "Usage: object-storage <version|gateway|node|maintenance|replicate|put|get|list|verify|node-token|node-register|node-drain-request|node-drain-approve|node-drain-status|migrate|site-init|tenant-create|credential-create|credential-revoke|bucket-create|bucket-list|usage|expire-uploads> [options]")
+		fmt.Fprintln(os.Stderr, "Usage: object-storage <version|gateway|node|maintenance|tier-worker|replicate|put|get|list|verify|node-token|node-register|node-drain-request|node-drain-approve|node-drain-status|migrate|site-init|tenant-create|credential-create|credential-revoke|bucket-create|bucket-list|usage|expire-uploads> [options]")
 		return nil
 	}
 	switch args[0] {
@@ -50,6 +50,8 @@ func run(ctx context.Context, args []string, logger *slog.Logger) error {
 		return runGateway(ctx, args[1:], logger)
 	case "maintenance":
 		return runMaintenance(ctx, args[1:], logger.With("service", "maintenance"))
+	case "tier-worker":
+		return runTierWorker(ctx, args[1:], logger.With("service", "tier-worker"))
 	case "replicate":
 		return runReplication(ctx, args[1:], logger.With("service", "replication"))
 	case "put", "get", "list":
@@ -104,6 +106,8 @@ func runGateway(ctx context.Context, args []string, logger *slog.Logger) error {
 	flags := flag.NewFlagSet("gateway", flag.ContinueOnError)
 	address := flags.String("listen", "127.0.0.1:8080", "gateway listen address")
 	spool := flags.String("spool", "", "private gateway staging directory")
+	cold := flags.String("cold-volume", "", "site-private durable cold filesystem")
+	restore := flags.String("restore-volume", "", "site-private temporary hot filesystem")
 	peer := flags.String("peer-origin", "", "verified standby origin for manual replication retries")
 	slots := flags.Int("spool-slots", 32, "maximum concurrently staged blocks")
 	timeout := flags.Duration("request-timeout", 5*time.Minute, "whole request timeout, including object transfer")
@@ -129,6 +133,11 @@ func runGateway(ctx context.Context, args []string, logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	closeTiers, err := controller.OpenTiers(*cold, *restore)
+	if err != nil {
+		return err
+	}
+	defer closeTiers()
 	var sender *cluster.ReplicationSender
 	if *peer != "" {
 		sender, err = cluster.NewReplicationSender(controller, *peer)

@@ -23,6 +23,7 @@ type ManifestBlock struct {
 type Object struct {
 	Version
 	Blocks []ManifestBlock
+	Tier   TierState
 }
 
 func (s *Store) Object(ctx context.Context, principal Principal, bucket, key string, versionID uint64, manifest bool) (Object, error) {
@@ -48,6 +49,10 @@ func (s *Store) Object(ctx context.Context, principal Principal, bucket, key str
 	}
 	if version.PrunedAt != nil {
 		return object, ErrVersionPruned
+	}
+	object.Tier, err = tierState(ctx, tx, version.ID)
+	if err != nil {
+		return Object{}, err
 	}
 	if manifest {
 		object.Blocks, err = loadObjectBlocks(ctx, tx, principal.tenant, version)

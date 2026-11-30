@@ -23,6 +23,7 @@ type Controller struct {
 	key   [32]byte
 	spool string
 	slots chan struct{}
+	tiers *tierVolumes
 }
 
 func New(store *metadata.Store, keyText, spool string, slots int) (*Controller, error) {

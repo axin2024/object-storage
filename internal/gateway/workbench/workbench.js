@@ -5,7 +5,7 @@ const query = (values) => new URLSearchParams(Object.entries(values).filter(([, 
 const stamp = (value) => value ? new Date(value).toLocaleString('zh-CN', {hour12: false}) : '—';
 const MiB = 1024 * 1024;
 const labels = {
-  objects: '对象与版本', uploads: '上传会话', usage: '容量与审计', archive: '版本归档', disaster: '跨站容灾',
+  objects: '对象与版本', uploads: '上传会话', usage: '容量与审计', archive: '版本归档', disaster: '跨站容灾', tiers: '分层与费用',
   open: '可续传', expired: '已过期', aborted: '已中止', published: '已发布',
   healthy: '通过', degraded: '副本不足', unrecoverable: '无可用副本',
   object_published: '发布对象', object_deleted: '添加删除标记', version_pruned: '清理历史版本',
@@ -33,6 +33,9 @@ const problems = {
   FAILOVER_STATE_CHANGED: '写端、确认水位或凭据已有变化，请刷新并再次预览',
   FAILOVER_INPUT: '切换请求字段无效',
   RECOVERY_UNAVAILABLE: '所选恢复点未核验、已到期或无法恢复该版本',
+  COLD_RESTORE_REQUIRED: '请先恢复这个冷层版本',
+  TIER_RATE_REQUIRED: '请先为这个存储桶发布费率',
+  TIER_UNAVAILABLE: '此网关的分层存储当前不可用',
 };
 const state = {
   token: '', bucket: '', buckets: new Map(), view: 'objects', revision: 0,
@@ -162,6 +165,9 @@ function action(text, handler, className = 'object-key', notice = 'message') {
 }
 
 async function chooseView(name) {
+  const tierButton = document.querySelector('[data-view="tiers"]');
+  tierButton.hidden = !state.buckets.get(state.bucket)?.can_admin;
+  if (name === 'tiers' && tierButton.hidden) name = 'objects';
   if (name !== 'objects') byID('details').close();
   state.view = name;
   for (const button of document.querySelectorAll('[data-view]')) {
@@ -182,6 +188,7 @@ async function loadPage(name, revision, append) {
   if (name === 'uploads') return loadUploads(revision, append);
   if (name === 'archive') return loadArchive(revision);
   if (name === 'disaster') return loadDisaster(revision);
+  if (name === 'tiers') return loadTiers(revision);
   return loadObjects(revision, append);
 }
 
@@ -353,6 +360,8 @@ async function openDetails(item, source = state.detail?.source) {
     ['创建时间', stamp(item.created_at)], ['版本状态', versionState(item)], ['SHA-256', item.sha256 || '—'],
   ]);
   byID('download-row').hidden = !active;
+  byID('version-tier').hidden = true;
+  byID('download').hidden = false;
   byID('open-version-archive').hidden = item.kind !== 'object';
   byID('version-history').hidden = true;
   byID('version-history').replaceChildren();
@@ -379,6 +388,9 @@ async function openDetails(item, source = state.detail?.source) {
   byID('detail-heading').focus({preventScroll: true});
   byID('detail-heading').scrollIntoView({block: 'nearest'});
   if (active) {
+    loadVersionTier(detail).catch(error => {
+      if (state.detail === detail) message('detail-note', error.message, true);
+    });
     try {
       const result = await data(bucketAPI('integrity', {key: item.object_key, version_id: item.version_id}));
       if (state.detail !== detail) return;

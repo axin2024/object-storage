@@ -14,7 +14,7 @@ import (
 	"github.com/golang-migrate/migrate/v4/source/iofs"
 )
 
-const SchemaVersion = 11
+const SchemaVersion = 12
 
 const schemaTable = "object_storage_schema_migrations"
 

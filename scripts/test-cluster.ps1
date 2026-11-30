@@ -81,9 +81,10 @@ function Start-StorageNode($Node, [string]$Directory, [string]$Label) {
     return Start-StorageProcess -Label $Label -ListenerPort $Node.Port -Arguments $arguments -Environment $private
 }
 
-function Start-StorageGateway([int]$ListenerPort, [string]$DSN, [string]$Label) {
+function Start-StorageGateway([int]$ListenerPort, [string]$DSN, [string]$Label, [string]$Cold, [string]$Temporary) {
     $spool = Join-Path $Fixture "$Label-spool"
     $arguments = @('gateway', '-listen', "127.0.0.1:$ListenerPort", '-spool', ('"{0}"' -f $spool))
+    if ($Cold) { $arguments += @('-cold-volume', ('"{0}"' -f $Cold), '-restore-volume', ('"{0}"' -f $Temporary)) }
     $environment = @{OBJECT_STORAGE_MYSQL_DSN = $DSN; OBJECT_STORAGE_CLUSTER_KEY = $clusterKey}
     return Start-StorageProcess -Label $Label -ListenerPort $ListenerPort -Arguments $arguments -Environment $environment
 }
@@ -339,6 +340,49 @@ try {
     }
     Write-Output "Restored MySQL plus three node directories. Version $($version.version_id) matches its original digest."
     Test-DrainPermissions $nodes[-1].Name
+    if ($previousVersion) {
+        Stop-StorageProcess $restored
+        $cold = Join-Path $Fixture 'tier-cold'
+        $temporary = Join-Path $Fixture 'tier-temporary'
+        $tierGateway = Start-StorageGateway -ListenerPort $gatewayPort -DSN $restoredDsn -Label 'gateway-tiers' -Cold $cold -Temporary $temporary
+        $api = "$env:OBJECT_STORAGE_GATEWAY_URL/v1/buckets/archive-files"
+        $versionURL = "$api/versions/$($version.version_id)"
+        $rates = '{"currency":"CNY","hot_per_gib_day":2,"cold_per_gib_day":1,"restore_per_gib_day":2,"migration_per_gib":0}'
+        $null = Invoke-RestMethod -Method Post -Uri "$api/tier-rates" -Headers $headers -ContentType 'application/json' -Body $rates
+        $null = Invoke-RestMethod -Method Put -Uri "$versionURL/tags" -Headers $headers -ContentType 'application/json' -Body '{"archive":"yes"}'
+        $policy = '{"prefix":"samples/","tag":"archive","value":"yes","minimum_age_days":0,"source":"hot","target":"cold","interval_seconds":3600}'
+        $preview = Invoke-RestMethod -Method Post -Uri "$api/tier-policy/preview" -Headers $headers -ContentType 'application/json' -Body $policy
+        if ($preview.eligible_count -ne 1 -or $preview.eligible_bytes -ne 12MB) { throw 'The original version was absent from the V4 preview' }
+        $published = Invoke-RestMethod -Method Post -Uri "$api/tier-policy" -Headers $headers -ContentType 'application/json' -Body $policy
+        $worker = @('tier-worker','-once','-spool',(Join-Path $Fixture 'tier-spool'),'-cold-volume',$cold,'-restore-volume',$temporary)
+        $null = Invoke-Storage @worker
+        $status = Invoke-RestMethod -Uri "$versionURL/tier" -Headers $headers
+        $coldRead = Invoke-WebRequest -Uri ($env:OBJECT_STORAGE_GATEWAY_URL + $path) -Headers $headers -SkipHttpErrorCheck
+        if ($status.layer -ne 'cold' -or $coldRead.StatusCode -ne 409 -or (Get-ChildItem -File -LiteralPath $cold).Count -ne 1) {
+            throw 'Original object failed cold tier cutover on upgraded metadata'
+        }
+        $queued = Invoke-RestMethod -Method Post -Uri "$versionURL/tier/restore" -Headers $headers -ContentType 'application/json' -Body '{"window_seconds":60}'
+        $replay = Invoke-RestMethod -Method Post -Uri "$versionURL/tier/restore" -Headers $headers -ContentType 'application/json' -Body '{"window_seconds":120}'
+        if ($queued.restore.job_id -ne $replay.restore.job_id) { throw 'Restoration was not deduplicated' }
+        $null = Invoke-Storage @worker
+        $tierFile = Join-Path $Fixture 'tier-restored-12mib.bin'
+        $tierDownload = Invoke-Storage get -version $version.version_id archive-files samples/three-parts.bin $tierFile | ConvertFrom-Json
+        $null = Invoke-Storage verify $tierFile $originalDigest
+        if ($tierDownload.bytes -ne 12MB -or $tierDownload.sha256 -ne $originalDigest -or $tierGateway.HasExited) {
+            throw 'Cold tier restoration changed the V3 bytes or checksum'
+        }
+        $finished = Invoke-RestMethod -Uri "$versionURL/tier" -Headers $headers
+        Save-Evidence -Name 'tier-upgrade' -Record @{
+            baseline_schema=$previousVersion.schema; schema=$schema.version; version=$version.version_id; sha256=$originalDigest
+            policy=$published.policy_id; job=$finished.restore.job_id; available_until=$finished.restore.available_until
+            restored_bytes=$tierDownload.bytes; blocked_before_restore=$coldRead.StatusCode
+        }
+        if ($env:OBJECT_STORAGE_TIER_EVIDENCE) {
+            $target = New-Item -Path $env:OBJECT_STORAGE_TIER_EVIDENCE -ItemType Directory -Force
+            Copy-Item -LiteralPath (Join-Path $Fixture 'tier-upgrade.json') -Destination $target.FullName
+        }
+        Write-Output "V4 tier worker migrated V3 version $($version.version_id) and restored its original digest via job $($finished.restore.job_id)."
+    }
 } finally {
     for ($i = $allProcesses.Count - 1; $i -ge 0; $i--) { Stop-StorageProcess $allProcesses[$i] }
     [Environment]::SetEnvironmentVariable('OBJECT_STORAGE_MYSQL_DSN', $liveDsn, 'Process')

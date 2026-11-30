@@ -26,5 +26,6 @@ func registerWorkbench(mux *http.ServeMux) {
 	mux.HandleFunc("GET /{$}", serve)
 	mux.HandleFunc("GET /workbench.js", serve)
 	mux.HandleFunc("GET /disaster.js", serve)
+	mux.HandleFunc("GET /tiers.js", serve)
 	mux.HandleFunc("GET /workbench.css", serve)
 }

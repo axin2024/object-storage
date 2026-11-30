@@ -33,6 +33,7 @@ func HandlerWithReplication(store *metadata.Store, controller *cluster.Controlle
 	gateway.registerReplication(mux)
 	gateway.registerRecovery(mux)
 	gateway.registerFailover(mux)
+	gateway.registerTiers(mux)
 	mux.HandleFunc("GET /healthz", gateway.health)
 	mux.HandleFunc("GET /v1/buckets", gateway.authorize(gateway.listBuckets))
 	mux.HandleFunc("GET /v1/usage", gateway.authorize(gateway.usage))
@@ -337,6 +338,12 @@ func (g native) failure(response http.ResponseWriter, err error) {
 		status, code = http.StatusPreconditionFailed, "VERSION_CONDITION_FAILED"
 	case errors.Is(err, metadata.ErrVersionPruned):
 		status, code = http.StatusGone, "OBJECT_VERSION_PRUNED"
+	case errors.Is(err, metadata.ErrTierRestore):
+		status, code = http.StatusConflict, "COLD_RESTORE_REQUIRED"
+	case errors.Is(err, metadata.ErrTierRateRequired):
+		status, code = http.StatusConflict, "TIER_RATE_REQUIRED"
+	case errors.Is(err, metadata.ErrTierUnavailable):
+		status, code = http.StatusServiceUnavailable, "TIER_UNAVAILABLE"
 	case errors.Is(err, metadata.ErrArchiveUnavailable):
 		status, code = http.StatusGone, "ARCHIVE_UNAVAILABLE"
 	case errors.Is(err, metadata.ErrRecoveryUnavailable):

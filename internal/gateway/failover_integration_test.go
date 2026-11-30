@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -202,9 +203,65 @@ func TestMySQLFailoverFrom100AndReverse104WithWriteEpochs(t *testing.T) {
 	if malformed.Field != "accepted_gap" {
 		t.Fatalf("invalid request field: %+v", malformed)
 	}
+	// Stage a tier migration for sequence 104 while only 100 is acknowledged.
+	newest, err := a.store.Object(ctx, a.actor, a.Bucket, object, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tierCtx := metadata.WithWriteEpoch(ctx, 1)
+	if err := a.store.SetTierTags(tierCtx, a.actor, a.Bucket, newest.ID, map[string]string{"segment": "latest"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.store.TierRates(tierCtx, a.actor, a.Bucket, &metadata.TierRateInput{Currency: "CNY", Hot: 2, Cold: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.store.TierPolicy(tierCtx, a.actor, a.Bucket, metadata.TierPolicy{
+		Prefix: "journal/", Tag: "segment", Value: "latest", Source: "hot", Target: "cold", IntervalSeconds: 3600,
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.store.TierSchedule(ctx); err != nil {
+		t.Fatal(err)
+	}
+	migration, err := a.store.ClaimTierJob(ctx, time.Minute)
+	if err != nil || migration.Version != newest.ID {
+		t.Fatalf("tier migration admission: %+v %v", migration, err)
+	}
+	if copied, err := a.store.FinishTierJob(ctx, migration, metadata.NewTierLocation()); err != nil || copied {
+		t.Fatalf("tier switch before replica acknowledgement: %v %v", copied, err)
+	}
+	jobs, err := a.store.TierJobs(ctx, a.actor, a.Bucket, 0, 10)
+	if err != nil || len(jobs) != 1 || jobs[0].Reason == nil || *jobs[0].Reason != "replica_lag" {
+		t.Fatalf("replica lag receipt: %+v %v", jobs, err)
+	}
+	db, err := sql.Open("mysql", primaryDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.ExecContext(ctx, "UPDATE storage_tier_jobs SET next_at=UTC_TIMESTAMP(6)-INTERVAL 1 SECOND WHERE id=?", migration.ID)
+	db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	migration, err = a.store.ClaimTierJob(ctx, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var firstFence metadata.FailoverReceipt
 	exchange(serverA, a, http.MethodPost, pathA+"/replication/fence", "isolate-a", 0,
 		metadata.FenceInput{Epoch: 1, Reason: "simulated network loss after sequence 104"}, http.StatusOK, &firstFence)
+	if copied, err := a.store.FinishTierJob(ctx, migration, metadata.NewTierLocation()); err != nil || copied {
+		t.Fatalf("tier switch after old writer fenced: %v %v", copied, err)
+	}
+	jobs, err = a.store.TierJobs(ctx, a.actor, a.Bucket, 0, 10)
+	if err != nil || len(jobs) != 1 || jobs[0].Reason == nil || *jobs[0].Reason != "write_epoch_changed" {
+		t.Fatalf("old writer tier receipt: %+v %v", jobs, err)
+	}
+	readBeforeCutover := exchange(serverA, a, http.MethodGet, pathA+"/object?key="+object, "", 0, nil, http.StatusOK, nil)
+	if string(readBeforeCutover) != "journal record 104" {
+		t.Fatalf("old tier still readable before cutover: %q", readBeforeCutover)
+	}
+	t.Logf("STO-04: tier job %d at version %d blocked first by receiver checkpoint 100 and then the fence; original bytes remained available", migration.ID, newest.ID)
 	serverA.Close()
 	exchange(serverB, b, http.MethodPost, pointPath+"/preview", "", 0,
 		map[string]string{"isolation_receipt": firstFence.Isolation}, http.StatusOK, &preview)
