@@ -22,8 +22,9 @@ type ManifestBlock struct {
 
 type Object struct {
 	Version
-	Blocks []ManifestBlock
-	Tier   TierState
+	Blocks       []ManifestBlock
+	Tier         TierState
+	PhysicalPool string
 }
 
 func (s *Store) Object(ctx context.Context, principal Principal, bucket, key string, versionID uint64, manifest bool) (Object, error) {
@@ -55,7 +56,7 @@ func (s *Store) Object(ctx context.Context, principal Principal, bucket, key str
 		return Object{}, err
 	}
 	if manifest {
-		object.Blocks, err = loadObjectBlocks(ctx, tx, principal.tenant, version)
+		err = loadPhysicalManifest(ctx, tx, principal.tenant, &object)
 		if err != nil {
 			return Object{}, err
 		}
@@ -66,6 +67,16 @@ func (s *Store) Object(ctx context.Context, principal Principal, bucket, key str
 func loadObjectVersion(ctx context.Context, tx *sql.Tx, tenant, bucket uint64, key string, versionID uint64) (Version, error) {
 	return scanVersion(tx.QueryRowContext(ctx, versionSelect+` WHERE h.tenant_id = ? AND h.bucket_id = ?
 		AND h.object_key = ? AND v.id = IF(? = 0, h.current_version_id, ?) AND v.quarantined_at IS NULL`, tenant, bucket, key, versionID, versionID))
+}
+
+func loadPhysicalManifest(ctx context.Context, tx *sql.Tx, tenant uint64, object *Object) error {
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT p.name FROM physical_version_pools a JOIN storage_pools p ON p.id=a.pool_id WHERE a.version_id=?),'')`,
+		object.ID).Scan(&object.PhysicalPool); err != nil {
+		return err
+	}
+	blocks, err := loadObjectBlocks(ctx, tx, tenant, object.Version)
+	object.Blocks = blocks
+	return err
 }
 
 func loadObjectBlocks(ctx context.Context, tx *sql.Tx, tenant uint64, version Version) ([]ManifestBlock, error) {
@@ -167,6 +178,14 @@ type listCursor struct {
 }
 
 func (s *Store) ListObjects(ctx context.Context, principal Principal, bucket, prefix, cursor string, versions bool, limit int) (ObjectPage, error) {
+	return s.listObjects(ctx, principal, bucket, prefix, cursor, versions, limit, false)
+}
+
+func (s *Store) PhysicalHeads(ctx context.Context, p Principal, bucket, prefix string) (ObjectPage, error) {
+	return s.listObjects(ctx, p, bucket, prefix, "", false, 1000, true)
+}
+
+func (s *Store) listObjects(ctx context.Context, principal Principal, bucket, prefix, cursor string, versions bool, limit int, admin bool) (ObjectPage, error) {
 	if len(prefix) > 1024 || !utf8.ValidString(prefix) || limit < 1 || limit > 1000 || len(cursor) > 24000 {
 		return ObjectPage{}, ErrInvalid
 	}
@@ -180,6 +199,9 @@ func (s *Store) ListObjects(ctx context.Context, principal Principal, bucket, pr
 		return ObjectPage{}, err
 	}
 	boundary := listCursor{Bucket: bucketID, Watermark: latest, Prefix: prefix, Versions: versions}
+	if admin && !principal.CanAdmin(bucketID) {
+		return ObjectPage{}, ErrForbidden
+	}
 	if cursor != "" {
 		data, err := base64.RawURLEncoding.DecodeString(cursor)
 		if err != nil || json.Unmarshal(data, &boundary) != nil || boundary.Bucket != bucketID || boundary.Prefix != prefix ||

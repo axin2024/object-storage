@@ -5,6 +5,7 @@ const query = (values) => new URLSearchParams(Object.entries(values).filter(([, 
 const stamp = (value) => value ? new Date(value).toLocaleString('zh-CN', {hour12: false}) : '—';
 const MiB = 1024 * 1024;
 const labels = {
+  physical: '存储池与恢复',
   objects: '对象与版本', uploads: '上传会话', usage: '容量与审计', archive: '版本归档', disaster: '跨站容灾', tiers: '分层与费用',
   open: '可续传', expired: '已过期', aborted: '已中止', published: '已发布',
   healthy: '通过', degraded: '副本不足', unrecoverable: '无可用副本',
@@ -19,6 +20,8 @@ const labels = {
 const nodeLabels = {active: '运行中', draining: '排空中', offline: '离线'};
 const replicaLabels = {healthy: '已核验', pending: '待同步', writing: '写入中', corrupt: '损坏', unreachable: '不可达'};
 const problems = {
+  POOL_CAPACITY_OR_DOMAIN_UNAVAILABLE: '目标池余量或独立故障域不足。调整存储池后重新预演。',
+  CHECKSUM_MISMATCH: '副本摘要与源文件不一致。修复目标节点后可重试原作业。',
   UNAUTHORIZED: '访问令牌无效或已过期', FORBIDDEN: '当前令牌没有此操作的权限', NOT_FOUND: '资源不存在或不在授权范围内',
   REPLICA_QUORUM_UNAVAILABLE: '验证通过的副本数量未达到写入门槛', MISSING_PARTS: '有分片尚未确认',
   MANIFEST_CONFLICT: '提交清单与已确认分片不一致', VERSION_CONDITION_FAILED: '对象版本已经变化，请刷新后重试',
@@ -189,6 +192,7 @@ async function loadPage(name, revision, append) {
   if (name === 'archive') return loadArchive(revision);
   if (name === 'disaster') return loadDisaster(revision);
   if (name === 'tiers') return loadTiers(revision);
+  if (name === 'physical') return loadPhysical();
   return loadObjects(revision, append);
 }
 

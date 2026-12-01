@@ -211,10 +211,37 @@ try {
         throw 'Range, tenant isolation, or embedded workbench probe failed'
     }
     if ($previousVersion) {
+        if ($previousVersion.schema -eq 12) {
+            $pendingVersion = Invoke-Storage put -if-version 0 archive-files upgrade/pending.bin $sample | ConvertFrom-Json
+            $pendingURL = "$env:OBJECT_STORAGE_GATEWAY_URL/v1/buckets/archive-files/delete-batches/v4-pending"
+            $selection = @{items=@(@{object_key='upgrade/pending.bin';expected_version=$pendingVersion.version_id})} | ConvertTo-Json -Depth 4
+            $pending = Invoke-RestMethod -Method Put -Uri $pendingURL -Headers $headers -ContentType 'application/json' -Body $selection
+            if ($pending.state -ne 'prepared') { throw 'The V4 pending batch was not prepared' }
+        }
         Stop-StorageProcess $gateway
+        if ($previousVersion.schema -eq 12) {
+            $backupArgs = @('--no-defaults','--protocol=TCP','--host=127.0.0.1',"--port=$Port",'--user=object_storage_test')
+            $oldDump = Join-Path $Fixture 'v4-before-upgrade.sql'
+            & (Join-Path $MySQLBin 'mysqldump.exe') @backupArgs --single-transaction --no-tablespaces --hex-blob --set-gtid-purged=OFF $Database "--result-file=$oldDump"
+            if ($LASTEXITCODE -ne 0) { throw 'V4 database backup failed' }
+            $Database += '_physical'
+            Get-Content -LiteralPath $oldDump -Raw -Encoding UTF8 | & (Join-Path $MySQLBin 'mysql.exe') @backupArgs "--database=$Database" --default-character-set=utf8mb4
+            if ($LASTEXITCODE -ne 0) { throw 'V4 database restore failed' }
+            $liveDsn = $liveDsn.Substring(0,$liveDsn.LastIndexOf('/')+1) + $Database
+            $env:OBJECT_STORAGE_MYSQL_DSN = $liveDsn
+            foreach ($node in $nodes) {
+                Stop-StorageProcess $node.Process
+                $copy = Join-Path $Fixture "$($node.Name)-upgrade"
+                Copy-Item -LiteralPath $node.Directory -Destination $copy -Recurse
+                $node.Directory = $copy
+            }
+        }
         $binary = $currentCLI
         $schema = Invoke-Storage migrate | ConvertFrom-Json
         if ($schema.version -le $previousVersion.schema) { throw 'The release fixture did not upgrade the previous schema' }
+        if ($previousVersion.schema -eq 12) {
+            foreach ($node in $nodes) { $node.Process = Start-StorageNode $node $node.Directory "$($node.Name)-upgrade" }
+        }
         $gateway = Start-StorageGateway -ListenerPort $gatewayPort -DSN $liveDsn -Label 'gateway-upgraded'
         $upgradedFile = Join-Path $Fixture 'upgraded-12mib.bin'
         $upgraded = Invoke-Storage get -version $version.version_id archive-files samples/three-parts.bin $upgradedFile | ConvertFrom-Json
@@ -224,6 +251,16 @@ try {
             throw 'The upgraded gateway changed the previous object version, length, or digest'
         }
         Write-Output "Upgraded $($previousVersion.version) schema $($previousVersion.schema) to $($schema.version), preserving version $($version.version_id) and original bytes."
+        if ($previousVersion.schema -eq 12) {
+            $denied = Invoke-WebRequest -Uri $pendingURL -Headers $otherHeaders -SkipHttpErrorCheck
+            $readback = Invoke-RestMethod -Uri $pendingURL -Headers $headers
+            $resumed = Invoke-RestMethod -Method Post -Uri "$pendingURL/execute" -Headers $headers
+            if ($denied.StatusCode -ne 404 -or $readback.batch_id -ne $pending.batch_id -or $readback.credential_id -ne $credential.id -or
+                $readback.state -ne 'prepared' -or $resumed.state -ne 'completed' -or !$resumed.items[0].delete_marker_id) {
+                throw 'V4 backup did not preserve the pending task, tenant boundary and completion'
+            }
+            Write-Output "Restored V4 SQL backup plus three data directories. Batch #$($pending.batch_id) resumed, delete marker #$($resumed.items[0].delete_marker_id), foreign credential returned 404, SHA256 $originalDigest."
+        }
     }
     $reportURL = "$env:OBJECT_STORAGE_GATEWAY_URL/v1/buckets/archive-files/object-report.json?key=samples%2Fthree-parts.bin&version_id=$($version.version_id)"
     $reportResponse = Invoke-WebRequest -Uri $reportURL -Headers $headers -TimeoutSec 20

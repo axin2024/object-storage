@@ -340,6 +340,8 @@ func (g native) failure(response http.ResponseWriter, err error) {
 		status, code = http.StatusGone, "OBJECT_VERSION_PRUNED"
 	case errors.Is(err, metadata.ErrTierRestore):
 		status, code = http.StatusConflict, "COLD_RESTORE_REQUIRED"
+	case errors.Is(err, metadata.ErrPoolPlanBlocked):
+		status, code = http.StatusConflict, "POOL_CAPACITY_OR_DOMAIN_UNAVAILABLE"
 	case errors.Is(err, metadata.ErrTierRateRequired):
 		status, code = http.StatusConflict, "TIER_RATE_REQUIRED"
 	case errors.Is(err, metadata.ErrTierUnavailable):

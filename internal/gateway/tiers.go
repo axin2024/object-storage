@@ -10,6 +10,19 @@ import (
 func (g native) registerTiers(mux *http.ServeMux) {
 	const bucket = "/v1/buckets/{bucket}/"
 	const version = bucket + "versions/{version}/"
+	mux.HandleFunc("POST "+bucket+"prefix-recoveries/preview", g.authorize(g.prefixRecoveryPlan))
+	mux.HandleFunc("POST "+bucket+"prefix-recoveries", g.authorize(g.prefixRecoveryPlan))
+	mux.HandleFunc("GET "+bucket+"prefix-recoveries/{job}", g.authorize(g.prefixRecoveryJob))
+	mux.HandleFunc("POST "+bucket+"prefix-recoveries/{job}/approve", g.authorize(g.prefixRecoveryJob))
+	mux.HandleFunc("POST "+bucket+"prefix-recoveries/{job}/run", g.authorize(g.prefixRecoveryJob))
+	mux.HandleFunc("GET "+bucket+"physical-usage", g.authorize(func(w http.ResponseWriter, r *http.Request, p metadata.Principal) {
+		report, err := g.controller.PhysicalUsage(r.Context(), p, r.PathValue("bucket"), r.URL.Query().Get("prefix"))
+		tierResponse(g, w, report, err)
+	}))
+	mux.HandleFunc("POST "+bucket+"physical-migrations/preview", g.authorize(g.physicalPreview))
+	mux.HandleFunc("POST "+bucket+"physical-migrations", g.authorize(g.startPhysical))
+	mux.HandleFunc("GET "+bucket+"physical-migrations/{job}", g.authorize(g.physicalJob))
+	mux.HandleFunc("POST "+bucket+"physical-migrations/{job}/run", g.authorize(g.physicalJob))
 	mux.HandleFunc("POST "+bucket+"tier-policy/preview", g.authorize(g.tierPolicy))
 	mux.HandleFunc("POST "+bucket+"tier-policy", g.authorize(g.tierPolicy))
 	mux.HandleFunc("GET "+bucket+"tier-jobs", g.authorize(g.tierJobs))
@@ -19,6 +32,85 @@ func (g native) registerTiers(mux *http.ServeMux) {
 	mux.HandleFunc("GET "+bucket+"tier-rates", g.authorize(g.tierRates))
 	mux.HandleFunc("POST "+bucket+"tier-rates", g.authorize(g.tierRates))
 	mux.HandleFunc("GET "+bucket+"tier-costs", g.authorize(g.tierCosts))
+}
+
+func (g native) physicalPreview(w http.ResponseWriter, r *http.Request, p metadata.Principal) {
+	var filter metadata.MigrationFilter
+	if err := readJSON(w, r, &filter); err != nil {
+		g.failure(w, err)
+		return
+	}
+	result, err := g.store.PreviewMigration(r.Context(), p, r.PathValue("bucket"), filter)
+	tierResponse(g, w, result, err)
+}
+
+func (g native) prefixRecoveryPlan(w http.ResponseWriter, r *http.Request, p metadata.Principal) {
+	var in struct {
+		metadata.RecoveryFilter
+		RequestKey string `json:"request_key"`
+	}
+	if err := readJSON(w, r, &in); err != nil {
+		g.failure(w, err)
+		return
+	}
+	if r.Pattern == "POST /v1/buckets/{bucket}/prefix-recoveries/preview" {
+		in.RequestKey = ""
+	} else if in.RequestKey == "" {
+		g.failure(w, metadata.ErrInvalid)
+		return
+	}
+	job, err := g.store.PlanPrefixRecovery(r.Context(), p, r.PathValue("bucket"), in.RequestKey, in.RecoveryFilter)
+	tierResponse(g, w, job, err)
+}
+
+func (g native) prefixRecoveryJob(w http.ResponseWriter, r *http.Request, p metadata.Principal) {
+	id, err := parsePositive(r.PathValue("job"))
+	if err != nil || id == 0 {
+		g.failure(w, metadata.ErrInvalid)
+		return
+	}
+	bucket := r.PathValue("bucket")
+	if r.Pattern == "POST /v1/buckets/{bucket}/prefix-recoveries/{job}/approve" {
+		if err = g.store.ApprovePrefixRecovery(r.Context(), p, bucket, id); err != nil {
+			g.failure(w, err)
+			return
+		}
+	}
+	var job metadata.PrefixRecovery
+	if r.Pattern == "POST /v1/buckets/{bucket}/prefix-recoveries/{job}/run" {
+		job, err = g.controller.RunPrefixRecovery(r.Context(), p, bucket, id)
+	} else {
+		job, err = g.store.PrefixRecovery(r.Context(), p, bucket, id)
+	}
+	tierResponse(g, w, job, err)
+}
+
+func (g native) startPhysical(w http.ResponseWriter, r *http.Request, p metadata.Principal) {
+	var input struct {
+		metadata.MigrationFilter
+		RequestKey string `json:"request_key"`
+	}
+	if err := readJSON(w, r, &input); err != nil {
+		g.failure(w, err)
+		return
+	}
+	job, err := g.store.StartPhysicalMigration(r.Context(), p, r.PathValue("bucket"), input.RequestKey, input.MigrationFilter)
+	tierResponse(g, w, job, err)
+}
+
+func (g native) physicalJob(w http.ResponseWriter, r *http.Request, p metadata.Principal) {
+	id, err := parsePositive(r.PathValue("job"))
+	if err != nil || id == 0 {
+		g.failure(w, metadata.ErrInvalid)
+		return
+	}
+	var job metadata.PhysicalMigration
+	if r.Method == http.MethodGet {
+		job, err = g.store.PhysicalMigration(r.Context(), p, r.PathValue("bucket"), id)
+	} else {
+		job, err = g.controller.RunPhysicalMigration(r.Context(), p, r.PathValue("bucket"), id)
+	}
+	tierResponse(g, w, job, err)
 }
 
 func (g native) tierPolicy(w http.ResponseWriter, r *http.Request, p metadata.Principal) {

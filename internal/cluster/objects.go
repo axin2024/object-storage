@@ -36,6 +36,12 @@ func (c *Controller) StreamObject(ctx context.Context, object metadata.Object, s
 		if err != nil {
 			return err
 		}
+		candidates = slices.DeleteFunc(candidates, func(r metadata.Replica) bool {
+			if object.PhysicalPool != "" {
+				return r.Pool != object.PhysicalPool
+			}
+			return r.Medium == "cold"
+		})
 		slices.SortStableFunc(candidates, func(a, b metadata.Replica) int {
 			if a.State == b.State || (a.State != "healthy" && b.State != "healthy") {
 				return 0
@@ -84,7 +90,7 @@ func (c *Controller) Complete(ctx context.Context, principal metadata.Principal,
 		readable := make([]metadata.Replica, 0, plan.Quorum)
 		var failures error
 		for _, replica := range candidates {
-			if candidateReadable(replica) && replica.Node.State == "active" {
+			if replica.Medium != "cold" && candidateReadable(replica) && replica.Node.State == "active" {
 				if err := c.checkReplica(ctx, block, replica); err != nil {
 					failures = errors.Join(failures, err)
 				} else {

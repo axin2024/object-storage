@@ -159,6 +159,7 @@ func (c *Controller) place(ctx context.Context, block metadata.Block, desired in
 	if err != nil {
 		return 0, err
 	}
+	candidates = slices.DeleteFunc(candidates, func(r metadata.Replica) bool { return r.Medium == "cold" })
 	slices.SortFunc(candidates, func(a, b metadata.Replica) int {
 		return strings.Compare(placementScore(block, b.Node.Name), placementScore(block, a.Node.Name))
 	})
@@ -242,11 +243,15 @@ func (c *Controller) observeReplica(ctx context.Context, block metadata.Block, r
 }
 
 func (c *Controller) writeReplica(ctx context.Context, block metadata.Block, replica metadata.Replica, body io.ReaderAt) error {
+	return c.writePoolReplica(ctx, block, replica, body, "")
+}
+
+func (c *Controller) writePoolReplica(ctx context.Context, block metadata.Block, replica metadata.Replica, body io.ReaderAt, pool string) error {
 	client, err := c.client(replica.Node)
 	if err != nil {
 		return err
 	}
-	lease, err := c.store.ClaimReplica(ctx, block.ID, replica.Node.ID)
+	lease, err := c.store.ClaimPoolReplica(ctx, block.ID, replica.Node.ID, pool)
 	if err != nil {
 		return err
 	}

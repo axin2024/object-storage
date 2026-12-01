@@ -32,6 +32,27 @@ func runMetadata(ctx context.Context, command string, args []string) error {
 		return err
 	}
 	switch command {
+	case "pool-configure":
+		flags := flag.NewFlagSet(command, flag.ContinueOnError)
+		copies := flags.Int("copies", 1, "minimum independently placed copies")
+		reserve := flags.Int64("reserve", 0, "minimum spare bytes per node")
+		if err := flags.Parse(args); err != nil {
+			return err
+		}
+		if flags.NArg() != 2 {
+			return errors.New("usage: object-storage pool-configure [-copies N] [-reserve BYTES] NAME hot|cold")
+		}
+		return metadataResult(store.ConfigurePool(ctx, flags.Arg(0), flags.Arg(1), *copies, *reserve))
+	case "pool-bind":
+		if len(args) != 3 {
+			return errors.New("usage: object-storage pool-bind POOL NODE SITE")
+		}
+		return metadataResult(store.BindPoolNode(ctx, args[0], args[1], args[2]))
+	case "pool-nodes":
+		if len(args) != 1 {
+			return errors.New("usage: object-storage pool-nodes POOL")
+		}
+		return metadataResult(store.PoolNodes(ctx, args[0]))
 	case "site-init":
 		if len(args) != 2 {
 			return errors.New("usage: object-storage site-init SITE_ID REGION")

@@ -422,9 +422,9 @@ func (s *Store) RecoveryObject(ctx context.Context, actor Principal, bucketName 
 	if version.PrunedAt != nil {
 		return Object{}, ErrRecoveryUnavailable
 	}
-	blocks, err := loadObjectBlocks(ctx, tx, actor.tenant, version)
-	if err != nil {
+	object := Object{Version: version}
+	if err := loadPhysicalManifest(ctx, tx, actor.tenant, &object); err != nil {
 		return Object{}, err
 	}
-	return Object{Version: version, Blocks: blocks}, tx.Commit()
+	return object, tx.Commit()
 }

@@ -20,6 +20,7 @@ $init = Join-Path $fixture 'init.sql'
 $database = 'object_storage_test_' + $nonce.Substring(0, 12)
 $restoreDatabase = $database + '_restore'
 $peerDatabase = $database + '_peer'
+$physicalDatabase = $database + '_physical'
 $password = [guid]::NewGuid().ToString('N')
 $rootPassword = [guid]::NewGuid().ToString('N')
 $mysqld = Join-Path $MySQLBin 'mysqld.exe'
@@ -30,6 +31,7 @@ $server = $null
 $originalDSN = [Environment]::GetEnvironmentVariable('OBJECT_STORAGE_TEST_MYSQL_DSN')
 $originalUpgradeDSN = [Environment]::GetEnvironmentVariable('OBJECT_STORAGE_TEST_UPGRADE_DSN')
 $originalPeerDSN = [Environment]::GetEnvironmentVariable('OBJECT_STORAGE_TEST_PEER_DSN')
+$originalPhysicalDSN = [Environment]::GetEnvironmentVariable('OBJECT_STORAGE_TEST_PHYSICAL_DSN')
 $originalAppDSN = [Environment]::GetEnvironmentVariable('OBJECT_STORAGE_MYSQL_DSN')
 $originalPassword = [Environment]::GetEnvironmentVariable('MYSQL_PWD')
 $originalTemp = [Environment]::GetEnvironmentVariable('TMP')
@@ -53,10 +55,12 @@ ALTER USER 'root'@'localhost' IDENTIFIED BY '$rootPassword';
 CREATE DATABASE $database CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin;
 CREATE DATABASE $restoreDatabase CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin;
 CREATE DATABASE $peerDatabase CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin;
+CREATE DATABASE $physicalDatabase CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin;
 CREATE USER 'object_storage_test'@'127.0.0.1' IDENTIFIED BY '$password';
 GRANT ALL PRIVILEGES ON $database.* TO 'object_storage_test'@'127.0.0.1';
 GRANT ALL PRIVILEGES ON $restoreDatabase.* TO 'object_storage_test'@'127.0.0.1';
 GRANT ALL PRIVILEGES ON $peerDatabase.* TO 'object_storage_test'@'127.0.0.1';
+GRANT ALL PRIVILEGES ON $physicalDatabase.* TO 'object_storage_test'@'127.0.0.1';
 "@ | Set-Content -LiteralPath $init -Encoding ascii
     $server = Start-Process -FilePath $mysqld -ArgumentList ($baseArgs + @('--bind-address=127.0.0.1', "--port=$port", ('--init-file="{0}"' -f $init))) -PassThru -WindowStyle Hidden
     $env:MYSQL_PWD = $password
@@ -76,6 +80,7 @@ GRANT ALL PRIVILEGES ON $peerDatabase.* TO 'object_storage_test'@'127.0.0.1';
     if ($Scenario -in 'Integration', 'DisasterLoad') {
         $env:OBJECT_STORAGE_TEST_UPGRADE_DSN = "object_storage_test:$password@tcp(127.0.0.1:$port)/$restoreDatabase"
         $env:OBJECT_STORAGE_TEST_PEER_DSN = "object_storage_test:$password@tcp(127.0.0.1:$port)/$peerDatabase"
+        $env:OBJECT_STORAGE_TEST_PHYSICAL_DSN = "object_storage_test:$password@tcp(127.0.0.1:$port)/$physicalDatabase"
         if ($Scenario -eq 'DisasterLoad') {
             if (!$EvidenceDirectory) { throw 'DisasterLoad requires -EvidenceDirectory' }
             $evidence = (New-Item -ItemType Directory -Path $EvidenceDirectory -Force).FullName
@@ -115,6 +120,7 @@ GRANT ALL PRIVILEGES ON $peerDatabase.* TO 'object_storage_test'@'127.0.0.1';
     [Environment]::SetEnvironmentVariable('OBJECT_STORAGE_TEST_MYSQL_DSN', $originalDSN, 'Process')
     [Environment]::SetEnvironmentVariable('OBJECT_STORAGE_TEST_UPGRADE_DSN', $originalUpgradeDSN, 'Process')
     [Environment]::SetEnvironmentVariable('OBJECT_STORAGE_TEST_PEER_DSN', $originalPeerDSN, 'Process')
+    [Environment]::SetEnvironmentVariable('OBJECT_STORAGE_TEST_PHYSICAL_DSN', $originalPhysicalDSN, 'Process')
     [Environment]::SetEnvironmentVariable('OBJECT_STORAGE_MYSQL_DSN', $originalAppDSN, 'Process')
     if (!$KeepFixture -and (Test-Path -LiteralPath $fixture)) {
         $absolute = (Resolve-Path -LiteralPath $fixture).Path

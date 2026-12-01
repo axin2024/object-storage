@@ -35,7 +35,7 @@ func main() {
 
 func run(ctx context.Context, args []string, logger *slog.Logger) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		fmt.Fprintln(os.Stderr, "Usage: object-storage <version|gateway|node|maintenance|tier-worker|replicate|put|get|list|verify|node-token|node-register|node-drain-request|node-drain-approve|node-drain-status|migrate|site-init|tenant-create|credential-create|credential-revoke|bucket-create|bucket-list|usage|expire-uploads> [options]")
+		fmt.Fprintln(os.Stderr, "Usage: object-storage <version|gateway|node|maintenance|tier-worker|replicate|put|get|list|verify|node-token|node-register|pool-configure|pool-bind|pool-nodes|node-drain-request|node-drain-approve|node-drain-status|migrate|site-init|tenant-create|credential-create|credential-revoke|bucket-create|bucket-list|usage|expire-uploads> [options]")
 		return nil
 	}
 	switch args[0] {
@@ -69,7 +69,7 @@ func run(ctx context.Context, args []string, logger *slog.Logger) error {
 		fmt.Fprintln(os.Stdout, token)
 		return nil
 	case "migrate", "site-init", "tenant-create", "credential-create", "credential-revoke", "bucket-create", "bucket-list", "usage",
-		"node-register", "node-drain-request", "node-drain", "node-drain-approve", "node-drain-status", "expire-uploads":
+		"node-register", "pool-configure", "pool-bind", "pool-nodes", "node-drain-request", "node-drain", "node-drain-approve", "node-drain-status", "expire-uploads":
 		return runMetadata(ctx, args[0], args[1:])
 	default:
 		return fmt.Errorf("unknown command %q", args[0])

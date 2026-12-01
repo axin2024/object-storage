@@ -199,7 +199,7 @@ func (s *Store) TierSource(ctx context.Context, job TierJob) (Object, error) {
 	}
 	o := Object{Version: v, Tier: state}
 	if job.Kind == "migration" {
-		o.Blocks, err = loadObjectBlocks(ctx, tx, job.Tenant, v)
+		err = loadPhysicalManifest(ctx, tx, job.Tenant, &o)
 	}
 	if err != nil {
 		return Object{}, err

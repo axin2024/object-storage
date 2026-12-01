@@ -200,6 +200,10 @@ func (s *Store) ClaimRemoval(ctx context.Context, blockID, nodeID uint64, drain 
 		if active < target {
 			return RemovalLease{}, false, nil
 		}
+		safe, err := physicalDrainAllowed(ctx, tx, blockID, nodeID)
+		if err != nil || !safe {
+			return RemovalLease{}, false, err
+		}
 	} else if blockState != "deleting" {
 		return RemovalLease{}, false, nil
 	}

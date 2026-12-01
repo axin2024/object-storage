@@ -36,6 +36,7 @@ type replicaFixture struct {
 	controller *cluster.Controller
 	token      string
 	root       string
+	clusterKey string
 }
 
 func newReplicaFixture(t *testing.T, dsn, site, region, bucket, label string) replicaFixture {
@@ -44,6 +45,26 @@ func newReplicaFixture(t *testing.T, dsn, site, region, bucket, label string) re
 }
 
 func newReplicaFixtureWithCapacity(t *testing.T, dsn, site, region, bucket, label string, capacity int64) replicaFixture {
+	return replicaFixtureWithNode(t, dsn, site, region, bucket, label, capacity, inProcessReplica)
+}
+
+func inProcessReplica(t *testing.T, root, token string) string {
+	t.Helper()
+	local, err := node.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { local.Close() })
+	handler, err := node.Handler(local, token, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	return server.URL
+}
+
+func replicaFixtureWithNode(t *testing.T, dsn, site, region, bucket, label string, capacity int64, start func(*testing.T, string, string) string) replicaFixture {
 	t.Helper()
 	cfg, err := mysql.ParseDSN(dsn)
 	if err != nil || !strings.HasPrefix(cfg.DBName, "object_storage_test_") {
@@ -83,23 +104,13 @@ func newReplicaFixtureWithCapacity(t *testing.T, dsn, site, region, bucket, labe
 		t.Fatal(err)
 	}
 	root := t.TempDir()
-	local, err := node.Open(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { local.Close() })
 	name := label + "-" + region
 	private, err := cluster.NodeToken(key, name)
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler, err := node.Handler(local, private, slog.New(slog.DiscardHandler))
-	if err != nil {
-		t.Fatal(err)
-	}
-	server := httptest.NewServer(handler)
-	t.Cleanup(server.Close)
-	if _, err := store.RegisterNode(ctx, name, region, server.URL, capacity); err != nil {
+	endpoint := start(t, root, private)
+	if _, err := store.RegisterNode(ctx, name, region, endpoint, capacity); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
@@ -111,12 +122,12 @@ func newReplicaFixtureWithCapacity(t *testing.T, dsn, site, region, bucket, labe
 		defer db.Close()
 		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if _, err := db.ExecContext(cleanup, "UPDATE nodes SET state='retired' WHERE name=? AND endpoint=?", name, server.URL); err != nil {
+		if _, err := db.ExecContext(cleanup, "UPDATE nodes SET state='retired' WHERE name=? AND endpoint=?", name, endpoint); err != nil {
 			t.Error(err)
 		}
 	})
 	return replicaFixture{SiteBucket: metadata.SiteBucket{StorageSite: identity, Tenant: tenant.Name, Bucket: bucket},
-		store: store, actor: actor, controller: controller, token: credential.Token, root: root}
+		store: store, actor: actor, controller: controller, token: credential.Token, root: root, clusterKey: key}
 }
 
 func randBytes() []byte {

@@ -31,6 +31,10 @@ type Replica struct {
 	Node    Node
 	State   string
 	Attempt uint64
+	Pool    string
+	Medium  string
+	Site    string
+	Reserve int64
 }
 
 type ReplicaLease struct {
@@ -68,8 +72,10 @@ func (s *Store) TouchNode(ctx context.Context, nodeID uint64) error {
 }
 
 func (s *Store) ReplicaCandidates(ctx context.Context, blockID uint64) ([]Replica, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+nodeFields+`, COALESCE(r.state, ''), COALESCE(r.generation, 0)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+nodeFields+`, COALESCE(r.state, ''), COALESCE(r.generation, 0),
+		COALESCE(p.name,''),COALESCE(p.medium,'hot'),COALESCE(m.site,''),COALESCE(p.reserve_bytes,0)
 		FROM nodes n LEFT JOIN replicas r ON r.node_id = n.id AND r.block_id = ?
+		LEFT JOIN storage_pool_nodes m ON m.node_id=n.id LEFT JOIN storage_pools p ON p.id=m.pool_id
 		WHERE n.state = 'active' OR (n.state = 'draining' AND r.block_id IS NOT NULL) ORDER BY n.id`, blockID)
 	if err != nil {
 		return nil, fmt.Errorf("read replica candidates: %w", err)
@@ -79,7 +85,8 @@ func (s *Store) ReplicaCandidates(ctx context.Context, blockID uint64) ([]Replic
 	for rows.Next() {
 		var r Replica
 		n := &r.Node
-		if err := rows.Scan(&n.ID, &n.Name, &n.Zone, &n.Endpoint, &n.State, &n.Capacity, &n.Used, &n.LastSeen, &r.State, &r.Attempt); err != nil {
+		if err := rows.Scan(&n.ID, &n.Name, &n.Zone, &n.Endpoint, &n.State, &n.Capacity, &n.Used, &n.LastSeen, &r.State, &r.Attempt,
+			&r.Pool, &r.Medium, &r.Site, &r.Reserve); err != nil {
 			return nil, fmt.Errorf("decode replica candidate: %w", err)
 		}
 		replicas = append(replicas, r)
@@ -88,6 +95,10 @@ func (s *Store) ReplicaCandidates(ctx context.Context, blockID uint64) ([]Replic
 }
 
 func (s *Store) ClaimReplica(ctx context.Context, blockID, nodeID uint64) (ReplicaLease, error) {
+	return s.ClaimPoolReplica(ctx, blockID, nodeID, "")
+}
+
+func (s *Store) ClaimPoolReplica(ctx context.Context, blockID, nodeID uint64, pool string) (ReplicaLease, error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return ReplicaLease{}, err
@@ -106,9 +117,6 @@ func (s *Store) ClaimReplica(ctx context.Context, blockID, nodeID uint64) (Repli
 		return ReplicaLease{}, fmt.Errorf("read replica generation: %w", err)
 	}
 	switch state {
-	case "healthy":
-		lease.Existing = true
-		return lease, nil
 	case "writing":
 		if leased {
 			return ReplicaLease{}, ErrReplicaBusy
@@ -126,7 +134,21 @@ func (s *Store) ClaimReplica(ctx context.Context, blockID, nodeID uint64) (Repli
 		Scan(&active, &free); err != nil {
 		return ReplicaLease{}, lookupError("lock storage node", err)
 	}
-	if !active || free < bytes {
+	var name, medium string
+	var reserve int64
+	err = tx.QueryRowContext(ctx, `SELECT p.name,p.medium,p.reserve_bytes FROM storage_pool_nodes m JOIN storage_pools p ON p.id=m.pool_id
+		WHERE m.node_id=? FOR SHARE`, nodeID).Scan(&name, &medium, &reserve)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return ReplicaLease{}, err
+	}
+	if !active || (pool != "" && pool != name) || (pool == "" && medium == "cold") {
+		return ReplicaLease{}, ErrNodeCapacity
+	}
+	if state == "healthy" {
+		lease.Existing = true
+		return lease, nil
+	}
+	if bytes > 0 && free-reserve < bytes {
 		return ReplicaLease{}, ErrNodeCapacity
 	}
 	if bytes > 0 {

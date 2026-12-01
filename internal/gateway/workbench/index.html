@@ -9,6 +9,7 @@
   <script src="/workbench.js" defer></script>
   <script src="/disaster.js" defer></script>
   <script src="/tiers.js" defer></script>
+  <script src="/physical.js" defer></script>
 </head>
 <body>
   <header class="topbar">
@@ -49,6 +50,7 @@
           <button type="button" data-view="archive">版本归档</button>
           <button type="button" data-view="disaster">跨站容灾</button>
           <button type="button" data-view="tiers" hidden>分层与费用</button>
+          <button type="button" data-view="physical">存储池与恢复</button>
         </nav>
       </aside>
       <section class="content">
@@ -295,6 +297,37 @@
               </table>
             </div>
           </div>
+        </section>
+        <section id="physical" class="view" hidden>
+          <div id="physical-admin" class="panel" hidden>
+            <h2>物理迁移</h2>
+            <form id="physical-move" class="toolbar">
+              <label>对象前缀<input name="prefix" placeholder="images/"></label>
+              <label>目标池<input name="pool" placeholder="cold-media" required></label>
+              <label>指定版本<input type="number" name="version_id" min="1"></label>
+              <label><input name="history" type="checkbox">同时迁移旧版本</label>
+              <button value="preview">预演迁移</button><button value="start">创建迁移作业</button>
+            </form>
+            <form id="physical-move-job" class="toolbar"><label>迁移作业编号<input name="id" type="number" min="1" required></label>
+              <button value="lookup">查询迁移</button><button value="run">执行或重试迁移</button></form>
+            <h2>副本用量</h2>
+            <form id="physical-bill" class="toolbar"><label>统计前缀<input name="prefix"></label><button>核验副本账单</button></form>
+          </div>
+          <div class="panel"><h2>恢复已删除的前缀</h2>
+            <form id="prefix-plan" class="toolbar">
+              <label>源前缀<input name="source_prefix" placeholder="images/" required></label>
+              <label>新前缀<input name="target_prefix" placeholder="restored/" required></label>
+              <label>快照时刻（含时区）<input name="as_of" placeholder="2026-12-01T10:00:00+08:00" required></label>
+              <label>指定历史版本<input name="version_id" type="number" min="1"></label>
+              <label>目标重名时<select name="collision_policy"><option value="skip">跳过重名文件</option><option value="fail">停止并保留进度</option></select></label>
+              <button value="preview">预览恢复目录</button><button id="prefix-apply" value="start">申请恢复</button>
+            </form>
+            <form id="prefix-job" class="toolbar"><label>恢复申请编号<input name="id" type="number" min="1" required></label>
+              <button value="lookup">查看回执</button><button id="prefix-approve" value="approve">批准恢复</button>
+              <button id="prefix-run" value="run">执行或重试恢复</button></form>
+          </div>
+          <p id="physical-summary" role="status"></p>
+          <div class="table-wrap"><table><thead><tr id="physical-head"></tr></thead><tbody id="physical-rows"></tbody></table></div>
         </section>
         <section id="tiers" class="view" hidden>
           <details class="panel">
